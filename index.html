@@ -1713,306 +1713,521 @@ MultiKit.VERSION = MK_VERSION;
       };
 
       // ==========================================
-      // 2. PUBG-Style 5-Head-Tall 3D Tactical Articulated Character Rig
+      // 2. 3D 모델 — 캐릭터 · 새총 · 근접 무기 · 아이템 · 보급/전리품 상자 · 수송기
+      //    작은 조각들을 정점 색(vertex color)으로 칠해 부위마다 지오메트리 하나로 합침 → 그리기 호출이 적음
+      //    지오메트리·머티리얼은 모든 캐릭터·아이템이 같이 씀 (캐릭터를 만들고 지워도 GPU 자원이 늘지 않음)
+      // ==========================================
+      const MODEL = { ready: false };
+      // 처음 쓸 때 만듦 (share() 는 아래 상태 구역에서 정의되므로 함수 안에서만 부름)
+      function M() {
+        if (MODEL.ready) return MODEL;
+        MODEL.ready = true;
+        MODEL.cloth = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82, metalness: 0.03 }));
+        MODEL.clothLooted = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.0, color: 0x5f6672 }));
+        MODEL.clothDouble = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, side: THREE.DoubleSide }));
+        MODEL.metal = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0.22 }));
+        MODEL.metalDouble = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0.22, side: THREE.DoubleSide }));
+        MODEL.glow = share(new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
+        MODEL.band = share(new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.5 }));
+        MODEL.leather = share(new THREE.MeshStandardMaterial({ color: 0x5b2a0e, roughness: 0.9 }));
+        MODEL.cord = share(new THREE.LineBasicMaterial({ color: 0xe2e8f0 }));
+        MODEL.prop = share(new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.6, metalness: 0.4 }));
+        MODEL.geo = new Map();
+        MODEL.lootRing = {};
+        MODEL.lootLabel = {};
+        return MODEL;
+      }
+
+      const PAL = {
+        skin: 0xe2a77f, skinDark: 0xc98d66, hair: 0x2b2420, eyeWhite: 0xf1f5f9, eye: 0x1f2937, mouth: 0x8b3a3a,
+        boot: 0x1c1917, sole: 0x0a0a0a, glove: 0x27272a, belt: 0x1c1917, buckle: 0xc9a227,
+        pack: 0x5b5a3c, packDark: 0x45442d, roll: 0x7c6a48, strap: 0x262420,
+        vest: 0x46503a, vestDark: 0x363e2c, pouch: 0x55603f,
+        helmet: 0x3f4a3a, helmetDark: 0x2b3328, visor: 0x0b1220, knee: 0x27272a
+      };
+
+      function shade(hex, k) {
+        const c = new THREE.Color(hex);
+        if (k <= 1) c.multiplyScalar(k);
+        else c.lerp(new THREE.Color(0xffffff), Math.min(1, k - 1));
+        return c.getHex();
+      }
+
+      // 모서리가 둥근 상자 (상자 꼭짓점을 안쪽 상자 + 반지름으로 밀어냄)
+      function roundedBox(w, h, d, r = 0.03, seg = 2) {
+        const g = new THREE.BoxGeometry(w, h, d, seg, seg, seg);
+        const p = g.attributes.position, n = g.attributes.normal;
+        r = Math.min(r, w / 2 - 1e-4, h / 2 - 1e-4, d / 2 - 1e-4);
+        const hx = w / 2 - r, hy = h / 2 - r, hz = d / 2 - r;
+        const v = new THREE.Vector3(), inner = new THREE.Vector3();
+        const cl = (a, m) => Math.max(-m, Math.min(m, a));
+        for (let i = 0; i < p.count; i++) {
+          v.fromBufferAttribute(p, i);
+          inner.set(cl(v.x, hx), cl(v.y, hy), cl(v.z, hz));
+          v.sub(inner);
+          if (v.lengthSq() < 1e-12) continue;
+          v.normalize();
+          n.setXYZ(i, v.x, v.y, v.z);
+          p.setXYZ(i, inner.x + v.x * r, inner.y + v.y * r, inner.z + v.z * r);
+        }
+        return g;
+      }
+      const RB = roundedBox;
+      const BOX = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+      const CYL = (rt, rb, h, seg = 10, open = false, ts = 0, tl = Math.PI * 2) => new THREE.CylinderGeometry(rt, rb, h, seg, 1, open, ts, tl);
+      const SPH = (r, ws = 10, hs = 8, ps = 0, pl = Math.PI * 2, ths = 0, thl = Math.PI) => new THREE.SphereGeometry(r, ws, hs, ps, pl, ths, thl);
+
+      // parts: [{ g: 지오메트리, c: 색, p: [x,y,z], r: [rx,ry,rz], s: 크기 또는 [sx,sy,sz], cf: (x,y,z)=>색 (정점별 색, 선택) }]
+      //   → 위치·법선·색만 가진 지오메트리 하나 (그리기 호출 1번)
+      const _mp = { m: new THREE.Matrix4(), q: new THREE.Quaternion(), e: new THREE.Euler(), s: new THREE.Vector3(), p: new THREE.Vector3(), c: new THREE.Color() };
+      function mergeParts(parts) {
+        const list = [];
+        let total = 0;
+        for (const pt of parts) {
+          const g = pt.g.index ? pt.g.toNonIndexed() : pt.g.clone();
+          const r = pt.r || [0, 0, 0], p = pt.p || [0, 0, 0];
+          const s = pt.s === undefined ? 1 : pt.s;
+          if (pt.q) _mp.q.copy(pt.q);
+          else { _mp.e.set(r[0], r[1], r[2]); _mp.q.setFromEuler(_mp.e); }
+          if (Array.isArray(s)) _mp.s.set(s[0], s[1], s[2]); else _mp.s.set(s, s, s);
+          _mp.p.set(p[0], p[1], p[2]);
+          _mp.m.compose(_mp.p, _mp.q, _mp.s);
+          g.applyMatrix4(_mp.m);
+          if (!g.attributes.normal) g.computeVertexNormals();
+          // 색을 안 주고 원본에 정점 색이 있으면 그대로 씀 (이미 합친 지오메트리를 다시 합칠 때)
+          const keep = pt.c === undefined && !pt.cf && g.attributes.color ? g.attributes.color : null;
+          list.push({ g, c: pt.c === undefined ? 0xffffff : pt.c, cf: pt.cf, keep });
+          total += g.attributes.position.count;
+          pt.g.dispose();
+        }
+        const pos = new Float32Array(total * 3), nor = new Float32Array(total * 3), col = new Float32Array(total * 3);
+        let o = 0;
+        for (const { g, c, cf, keep } of list) {
+          const pa = g.attributes.position, na = g.attributes.normal;
+          pos.set(pa.array, o * 3);
+          nor.set(na.array, o * 3);
+          if (keep) {
+            col.set(keep.array, o * 3);
+            o += pa.count;
+            g.dispose();
+            continue;
+          }
+          _mp.c.set(c);
+          for (let i = 0; i < pa.count; i++) {
+            if (cf) _mp.c.set(cf(pa.getX(i), pa.getY(i), pa.getZ(i)));
+            col[(o + i) * 3] = _mp.c.r;
+            col[(o + i) * 3 + 1] = _mp.c.g;
+            col[(o + i) * 3 + 2] = _mp.c.b;
+          }
+          o += pa.count;
+          g.dispose();
+        }
+        const out = new THREE.BufferGeometry();
+        out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+        out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+        out.computeBoundingSphere();
+        return out;
+      }
+
+      function cachedGeo(key, build) {
+        const cache = M().geo;
+        let g = cache.get(key);
+        if (!g) { g = share(build()); cache.set(key, g); }
+        return g;
+      }
+
+      // ── 캐릭터 부위 ──
+      function pelvisGeo(pants) {
+        return cachedGeo(`pelvis:${pants}`, () => mergeParts([
+          { g: RB(0.45, 0.2, 0.27, 0.05), c: pants, p: [0, 0.82, 0] },
+          { g: BOX(0.47, 0.06, 0.285), c: PAL.belt, p: [0, 0.905, 0] },
+          { g: BOX(0.07, 0.05, 0.02), c: PAL.buckle, p: [0, 0.905, -0.147] },
+          { g: RB(0.08, 0.12, 0.1, 0.02), c: PAL.pouch, p: [0.255, 0.84, 0.03] },
+          { g: RB(0.12, 0.08, 0.06, 0.015), c: PAL.packDark, p: [-0.11, 0.86, 0.15] }
+        ]));
+      }
+
+      function torsoGeo(shirt, tie) {
+        const light = shade(shirt, 1.14), dark = shade(shirt, 0.82), flap = shade(shirt, 0.7);
+        return cachedGeo(`torso:${shirt}:${tie}`, () => mergeParts([
+          { g: RB(0.48, 0.6, 0.26, 0.06), c: shirt, p: [0, 0.31, 0] },
+          // 깃
+          { g: BOX(0.12, 0.05, 0.1), c: light, p: [-0.065, 0.6, -0.1], r: [0.35, 0, 0.45] },
+          { g: BOX(0.12, 0.05, 0.1), c: light, p: [0.065, 0.6, -0.1], r: [0.35, 0, -0.45] },
+          // 넥타이
+          { g: BOX(0.07, 0.3, 0.02), c: tie, p: [0, 0.4, -0.138] },
+          { g: BOX(0.085, 0.06, 0.03), c: shade(tie, 0.8), p: [0, 0.565, -0.14] },
+          // 가슴 주머니
+          { g: BOX(0.11, 0.1, 0.015), c: dark, p: [-0.13, 0.41, -0.134] },
+          { g: BOX(0.11, 0.1, 0.015), c: dark, p: [0.13, 0.41, -0.134] },
+          { g: BOX(0.115, 0.025, 0.02), c: flap, p: [-0.13, 0.465, -0.136] },
+          { g: BOX(0.115, 0.025, 0.02), c: flap, p: [0.13, 0.465, -0.136] },
+          // 배낭 + 침낭 + 멜빵
+          { g: RB(0.36, 0.44, 0.17, 0.05), c: PAL.pack, p: [0, 0.33, 0.215] },
+          { g: RB(0.28, 0.2, 0.07, 0.03), c: PAL.packDark, p: [0, 0.23, 0.32] },
+          { g: RB(0.06, 0.24, 0.12, 0.02), c: PAL.packDark, p: [-0.205, 0.3, 0.215] },
+          { g: RB(0.06, 0.24, 0.12, 0.02), c: PAL.packDark, p: [0.205, 0.3, 0.215] },
+          { g: CYL(0.075, 0.075, 0.42, 12), c: PAL.roll, p: [0, 0.6, 0.235], r: [0, 0, Math.PI / 2] },
+          { g: CYL(0.079, 0.079, 0.03, 12), c: PAL.strap, p: [-0.12, 0.6, 0.235], r: [0, 0, Math.PI / 2] },
+          { g: CYL(0.079, 0.079, 0.03, 12), c: PAL.strap, p: [0.12, 0.6, 0.235], r: [0, 0, Math.PI / 2] },
+          { g: BOX(0.05, 0.035, 0.3), c: PAL.strap, p: [-0.17, 0.605, 0.03] },
+          { g: BOX(0.05, 0.035, 0.3), c: PAL.strap, p: [0.17, 0.605, 0.03] },
+          { g: BOX(0.05, 0.14, 0.02), c: PAL.strap, p: [-0.17, 0.54, -0.136] },
+          { g: BOX(0.05, 0.14, 0.02), c: PAL.strap, p: [0.17, 0.54, -0.136] }
+        ]));
+      }
+
+      function headGeo() {
+        return cachedGeo('head', () => mergeParts([
+          { g: CYL(0.085, 0.095, 0.12, 12), c: PAL.skinDark, p: [0, 0.04, 0] },
+          { g: RB(0.34, 0.37, 0.33, 0.06, 3), c: PAL.skin, p: [0, 0.255, 0] },
+          { g: RB(0.045, 0.09, 0.065, 0.02), c: PAL.skinDark, p: [-0.175, 0.245, 0.015] },
+          { g: RB(0.045, 0.09, 0.065, 0.02), c: PAL.skinDark, p: [0.175, 0.245, 0.015] },
+          // 머리카락
+          { g: RB(0.36, 0.12, 0.35, 0.05), c: PAL.hair, p: [0, 0.415, 0.008] },
+          { g: RB(0.35, 0.2, 0.08, 0.03), c: PAL.hair, p: [0, 0.33, 0.14] },
+          { g: RB(0.05, 0.12, 0.2, 0.02), c: PAL.hair, p: [-0.162, 0.35, 0.06] },
+          { g: RB(0.05, 0.12, 0.2, 0.02), c: PAL.hair, p: [0.162, 0.35, 0.06] },
+          { g: RB(0.3, 0.05, 0.06, 0.02), c: PAL.hair, p: [0, 0.385, -0.148], r: [0.25, 0, 0] },
+          // 얼굴: 눈 · 눈썹 · 코 · 입
+          { g: BOX(0.07, 0.045, 0.012), c: PAL.eyeWhite, p: [-0.075, 0.275, -0.166] },
+          { g: BOX(0.07, 0.045, 0.012), c: PAL.eyeWhite, p: [0.075, 0.275, -0.166] },
+          { g: BOX(0.032, 0.04, 0.014), c: PAL.eye, p: [-0.07, 0.272, -0.169] },
+          { g: BOX(0.032, 0.04, 0.014), c: PAL.eye, p: [0.07, 0.272, -0.169] },
+          { g: BOX(0.085, 0.02, 0.014), c: PAL.hair, p: [-0.075, 0.322, -0.166], r: [0, 0, 0.08] },
+          { g: BOX(0.085, 0.02, 0.014), c: PAL.hair, p: [0.075, 0.322, -0.166], r: [0, 0, -0.08] },
+          { g: RB(0.045, 0.075, 0.05, 0.015), c: PAL.skinDark, p: [0, 0.222, -0.17] },
+          { g: BOX(0.09, 0.018, 0.012), c: PAL.mouth, p: [0, 0.155, -0.166] }
+        ]));
+      }
+
+      // 스페츠나츠 헬멧 (돔 + 귀 보호대 + 얼굴 가리개)
+      function helmetGeo() {
+        return cachedGeo('helmet', () => mergeParts([
+          { g: SPH(0.262, 18, 8, 0, Math.PI * 2, 0, Math.PI / 2), c: PAL.helmet, p: [0, 0.34, 0.005], s: [1, 0.9, 1.04] },
+          { g: CYL(0.266, 0.27, 0.05, 18), c: PAL.helmetDark, p: [0, 0.335, 0.005], s: [1, 1, 1.04] },
+          { g: RB(0.05, 0.15, 0.13, 0.02), c: PAL.helmetDark, p: [-0.24, 0.25, 0.015] },
+          { g: RB(0.05, 0.15, 0.13, 0.02), c: PAL.helmetDark, p: [0.24, 0.25, 0.015] },
+          { g: CYL(0.262, 0.262, 0.22, 18, true, Math.PI - 0.95, 1.9), c: PAL.visor, p: [0, 0.235, 0.005] },
+          { g: CYL(0.026, 0.026, 0.03, 8), c: PAL.helmetDark, p: [-0.265, 0.3, -0.05], r: [0, 0, Math.PI / 2] },
+          { g: CYL(0.026, 0.026, 0.03, 8), c: PAL.helmetDark, p: [0.265, 0.3, -0.05], r: [0, 0, Math.PI / 2] }
+        ]));
+      }
+      function visorGlowGeo() {
+        return cachedGeo('visorGlow', () => mergeParts([{ g: BOX(0.26, 0.032, 0.02), p: [0, 0.27, -0.265] }]));
+      }
+
+      // 방탄 조끼 (플레이트 캐리어 + 탄창 주머니 + 무전기)
+      function vestGeo() {
+        return cachedGeo('vest', () => mergeParts([
+          { g: RB(0.54, 0.44, 0.33, 0.06), c: PAL.vest, p: [0, 0.35, 0] },
+          { g: BOX(0.56, 0.1, 0.345), c: PAL.vestDark, p: [0, 0.16, 0] },
+          { g: BOX(0.09, 0.04, 0.34), c: PAL.vestDark, p: [-0.15, 0.58, 0] },
+          { g: BOX(0.09, 0.04, 0.34), c: PAL.vestDark, p: [0.15, 0.58, 0] },
+          { g: RB(0.1, 0.15, 0.06, 0.02), c: PAL.pouch, p: [-0.13, 0.27, -0.19] },
+          { g: RB(0.1, 0.15, 0.06, 0.02), c: PAL.pouch, p: [0, 0.27, -0.19] },
+          { g: RB(0.1, 0.15, 0.06, 0.02), c: PAL.pouch, p: [0.13, 0.27, -0.19] },
+          { g: BOX(0.36, 0.025, 0.02), c: PAL.vestDark, p: [0, 0.49, -0.168] },
+          { g: RB(0.08, 0.13, 0.08, 0.02), c: PAL.pouch, p: [0.29, 0.34, 0.03] },
+          { g: CYL(0.011, 0.011, 0.2, 6), c: PAL.strap, p: [0.3, 0.5, 0.06] }
+        ]));
+      }
+
+      function upperArmGeo(shirt) {
+        return cachedGeo(`uarm:${shirt}`, () => mergeParts([
+          { g: SPH(0.079, 12, 8), c: shirt, p: [0, -0.025, 0], s: [1, 0.9, 1] },
+          { g: RB(0.15, 0.26, 0.15, 0.045), c: shirt, p: [0, -0.12, 0] },
+          { g: BOX(0.158, 0.035, 0.158), c: shade(shirt, 0.85), p: [0, -0.235, 0] }
+        ]));
+      }
+
+      // 아래팔 + 장갑 (엄지는 몸 안쪽)
+      function forearmGeo(isLeft) {
+        const tx = isLeft ? 0.062 : -0.062;
+        return cachedGeo(`farm:${isLeft ? 'L' : 'R'}`, () => mergeParts([
+          { g: SPH(0.064, 10, 8), c: PAL.skin, p: [0, 0, 0] },
+          { g: RB(0.12, 0.19, 0.12, 0.04), c: PAL.skin, p: [0, -0.095, 0] },
+          { g: RB(0.136, 0.045, 0.136, 0.015), c: PAL.glove, p: [0, -0.188, 0] },
+          { g: RB(0.13, 0.11, 0.14, 0.04), c: PAL.glove, p: [0, -0.245, -0.005] },
+          { g: RB(0.04, 0.07, 0.05, 0.015), c: PAL.glove, p: [tx, -0.23, -0.045] }
+        ]));
+      }
+
+      function thighGeo(pants, isLeft) {
+        return cachedGeo(`thigh:${pants}:${isLeft ? 'L' : 'R'}`, () => mergeParts([
+          { g: RB(0.19, 0.4, 0.2, 0.06), c: pants, p: [0, -0.19, 0] },
+          { g: RB(0.035, 0.13, 0.12, 0.012), c: shade(pants, 0.78), p: [isLeft ? -0.105 : 0.105, -0.2, 0] }
+        ]));
+      }
+
+      // 정강이 + 무릎 보호대 + 전투화
+      function shinGeo(pants) {
+        return cachedGeo(`shin:${pants}`, () => mergeParts([
+          { g: SPH(0.088, 10, 8), c: pants, p: [0, 0, 0], s: [1, 0.85, 1] },
+          { g: RB(0.17, 0.25, 0.18, 0.05), c: pants, p: [0, -0.13, 0] },
+          { g: RB(0.17, 0.11, 0.05, 0.02), c: PAL.knee, p: [0, -0.02, -0.095] },
+          { g: RB(0.18, 0.1, 0.19, 0.03), c: PAL.boot, p: [0, -0.27, 0] },
+          { g: RB(0.19, 0.12, 0.28, 0.045), c: PAL.boot, p: [0, -0.34, -0.04] },
+          { g: BOX(0.2, 0.03, 0.29), c: PAL.sole, p: [0, -0.395, -0.04] }
+        ]));
+      }
+
+      // ── 새총 (손잡이·갈래는 나무/컴파운드 머티리얼을 바꿔 끼우므로 색 없이) ──
+      function slHandleGeo() {
+        return cachedGeo('sl:handle', () => mergeParts([
+          { g: CYL(0.028, 0.034, 0.24, 10), p: [0, -0.1, 0] },
+          { g: SPH(0.042, 10, 8), p: [0, 0.02, 0], s: [1.15, 0.9, 0.9] }
+        ]));
+      }
+      function slForkGeo() {
+        return cachedGeo('sl:fork', () => mergeParts([
+          { g: CYL(0.022, 0.028, 0.23, 10), p: [0, 0, 0] },
+          { g: SPH(0.03, 8, 6), p: [0, 0.115, 0] },
+          { g: CYL(0.031, 0.031, 0.035, 10), p: [0, 0.085, 0] }
+        ]));
+      }
+      function slGripGeo() {
+        return cachedGeo('sl:grip', () => mergeParts([
+          { g: CYL(0.039, 0.039, 0.024, 12), c: 0x3b1d0b, p: [0, -0.07, 0] },
+          { g: CYL(0.04, 0.04, 0.024, 12), c: 0x4a2410, p: [0, -0.11, 0] },
+          { g: CYL(0.041, 0.041, 0.024, 12), c: 0x3b1d0b, p: [0, -0.15, 0] },
+          { g: SPH(0.04, 10, 8), c: 0x2a1408, p: [0, -0.22, 0] }
+        ]));
+      }
+      // 컴파운드 새총 전용: 손목 지지대 + 도르래
+      function slBraceGeo() {
+        return cachedGeo('sl:brace', () => mergeParts([
+          { g: BOX(0.022, 0.022, 0.17), c: 0x94a3b8, p: [0, -0.17, 0.07], r: [-0.45, 0, 0] },
+          { g: new THREE.TorusGeometry(0.075, 0.012, 6, 18), c: 0x64748b, p: [0, -0.08, 0.13] },
+          { g: CYL(0.032, 0.032, 0.022, 10), c: 0x38bdf8, p: [0, -0.215, 0] },
+          { g: CYL(0.022, 0.022, 0.07, 10), c: 0xcbd5e1, p: [-0.14, 0.18, 0], r: [0, 0, Math.PI / 2], s: [1, 0.5, 1] },
+          { g: CYL(0.022, 0.022, 0.07, 10), c: 0xcbd5e1, p: [0.14, 0.18, 0], r: [0, 0, Math.PI / 2], s: [1, 0.5, 1] }
+        ]));
+      }
+      // 손잡이 + 감은 가죽 + 두 갈래 (+ 컴파운드는 손목 지지대) 를 한 덩어리로 → 그리기 호출 1번
+      const SL_FORK_L = { p: [-0.07, 0.09, 0], r: [0, 0, 0.66] };
+      const SL_FORK_R = { p: [0.07, 0.09, 0], r: [0, 0, -0.66] };
+      function slFrameGeo(compound) {
+        return cachedGeo(`sl:frame:${compound ? 'C' : 'W'}`, () => {
+          const frame = compound ? 0x38bdf8 : 0x8b4a1e;
+          const parts = [
+            { g: slHandleGeo().clone(), c: frame },
+            { g: slGripGeo().clone() },
+            { g: slForkGeo().clone(), c: frame, p: SL_FORK_L.p, r: SL_FORK_L.r },
+            { g: slForkGeo().clone(), c: frame, p: SL_FORK_R.p, r: SL_FORK_R.r }
+          ];
+          if (compound) parts.push({ g: slBraceGeo().clone() });
+          return mergeParts(parts);
+        });
+      }
+      function pouchGeo() {
+        return cachedGeo('sl:pouch', () => mergeParts([{ g: RB(0.1, 0.065, 0.075, 0.025), p: [0, 0, 0] }]));
+      }
+      // 고무줄: 길이 1 짜리 원기둥(바닥이 원점) → 매 프레임 두 점 사이로 늘려 씀
+      function bandGeo() {
+        return cachedGeo('sl:band', () => mergeParts([{ g: CYL(0.011, 0.011, 1, 6), p: [0, 0.5, 0] }]));
+      }
+
+      // ── 근접 무기 (손 그룹 기준: +y 가 무기 끝) ──
+      function panGeo() {
+        return cachedGeo('pan', () => {
+          const prof = [[0, 0], [0.17, 0], [0.195, 0.008], [0.215, 0.035], [0.226, 0.062], [0.213, 0.064], [0.2, 0.04], [0.178, 0.017], [0, 0.017]]
+            .map(([x, y]) => new THREE.Vector2(x, y));
+          return mergeParts([
+            { g: new THREE.LatheGeometry(prof, 24), c: 0x232327, p: [0, 0.34, 0], r: [Math.PI / 2, 0, 0] },
+            { g: CYL(0.018, 0.022, 0.08, 8), c: 0x2a2a2e, p: [0, 0.1, 0.01] },
+            { g: RB(0.046, 0.15, 0.036, 0.016), c: 0x4a2c17, p: [0, 0, 0.01] },
+            { g: new THREE.TorusGeometry(0.018, 0.005, 5, 10), c: 0x52525b, p: [0, -0.085, 0.01], r: [0, Math.PI / 2, 0] }
+          ]);
+        });
+      }
+      function crowbarGeo() {
+        return cachedGeo('crowbar', () => {
+          const curve = new THREE.CatmullRomCurve3([
+            new THREE.Vector3(0, -0.05, 0), new THREE.Vector3(0, 0.2, 0), new THREE.Vector3(0, 0.43, 0),
+            new THREE.Vector3(0.015, 0.495, 0), new THREE.Vector3(0.06, 0.53, 0), new THREE.Vector3(0.105, 0.515, 0)
+          ]);
+          const steel = (x, y) => (y > 0.44 || y < 0.0 ? 0x9ca3af : 0xdc2626);
+          return mergeParts([
+            { g: new THREE.TubeGeometry(curve, 28, 0.019, 7, false), cf: steel },
+            { g: BOX(0.048, 0.03, 0.012), c: 0x9ca3af, p: [0, -0.062, 0] },
+            { g: BOX(0.03, 0.012, 0.03), c: 0x9ca3af, p: [0.11, 0.508, 0], r: [0, 0, -0.5] }
+          ]);
+        });
+      }
+      function macheteGeo() {
+        return cachedGeo('machete', () => {
+          const sh = new THREE.Shape();
+          sh.moveTo(-0.012, 0.13);
+          sh.lineTo(-0.02, 0.44);
+          sh.quadraticCurveTo(-0.02, 0.6, 0.03, 0.6);
+          sh.quadraticCurveTo(0.062, 0.56, 0.056, 0.46);
+          sh.lineTo(0.04, 0.14);
+          sh.lineTo(-0.012, 0.13);
+          const blade = new THREE.ExtrudeGeometry(sh, { depth: 0.008, bevelEnabled: true, bevelThickness: 0.002, bevelSize: 0.003, bevelSegments: 1, curveSegments: 6 });
+          blade.deleteAttribute('uv');
+          return mergeParts([
+            { g: blade, cf: (x, y, z) => (z < -0.045 ? 0xf1f5f9 : 0xc4cad1), p: [-0.004, 0, 0], r: [0, Math.PI / 2, 0] },
+            { g: RB(0.042, 0.13, 0.05, 0.015), c: 0x5b3a1e, p: [0, 0.05, 0] },
+            { g: BOX(0.05, 0.022, 0.085), c: 0x3f3f46, p: [0, 0.125, -0.01] },
+            { g: CYL(0.007, 0.007, 0.046, 6), c: 0xd4d4d8, p: [0, 0.02, 0], r: [0, 0, Math.PI / 2] },
+            { g: CYL(0.007, 0.007, 0.046, 6), c: 0xd4d4d8, p: [0, 0.08, 0], r: [0, 0, Math.PI / 2] }
+          ]);
+        });
+      }
+
+      // ── 낙하산 (줄무늬 캐노피 + 줄) ──
+      function canopyGeo(hex, big = false) {
+        return cachedGeo(`canopy:${hex}:${big ? 'B' : 'S'}`, () => {
+          const g = mergeParts([{ g: SPH(2, 22, 5, 0, Math.PI * 2, 0, 0.62), c: hex, s: big ? [1, 0.5, 1] : [1.25, 0.45, 0.62] }]);
+          const pos = g.attributes.position, col = g.attributes.color;
+          const c1 = new THREE.Color(hex), c2 = new THREE.Color(0xf8fafc);
+          for (let i = 0; i < pos.count; i += 3) {
+            const cx = (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3;
+            const cz = (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3;
+            const panel = Math.floor(((Math.atan2(cz, cx) + Math.PI) / (Math.PI * 2)) * 10);
+            const c = panel % 2 ? c1 : c2;
+            for (let k = 0; k < 3; k++) col.setXYZ(i + k, c.r, c.g, c.b);
+          }
+          return g;
+        });
+      }
+      // 캐노피 테두리(반지름 rx·rz, 높이 y)와 아래 고정점들을 잇는 줄
+      function cordsGeo(key, anchors, rx, rz, y, n) {
+        return cachedGeo(`cords:${key}`, () => {
+          const pts = [];
+          for (let i = 0; i < n; i++) {
+            const a = (i / n) * Math.PI * 2;
+            const top = new THREE.Vector3(Math.cos(a) * rx, y, Math.sin(a) * rz);
+            let best = anchors[0];
+            for (const an of anchors) if (an.distanceToSquared(top) < best.distanceToSquared(top)) best = an;
+            pts.push(best.clone(), top);
+          }
+          return new THREE.BufferGeometry().setFromPoints(pts);
+        });
+      }
+
+      // ==========================================
+      // 캐릭터 (5등신 전술 캐릭터 — 팔꿈치·무릎 관절 포함)
+      //   애니메이션이 쓰는 이름(rig.*)은 예전과 같음
       // ==========================================
       function createTactical3DCharacter(isPlayer, shirtHex = null) {
+        const R = M();
+        const shirt = shirtHex == null ? (isPlayer ? 0xf8fafc : 0x991b1b) : shirtHex;
+        const pants = isPlayer ? 0x1e3a5f : 0x374151;
+        const tie = isPlayer ? 0xb91c1c : 0x1e293b;
+        const mesh = (geo, mat, shadow = false) => {
+          const m = new THREE.Mesh(geo, mat);
+          m.castShadow = shadow;
+          return m;
+        };
+
         const root = new THREE.Group();
         const bodyGroup = new THREE.Group();
         root.add(bodyGroup);
+        bodyGroup.add(mesh(pelvisGeo(pants), R.cloth, true));
 
-        // Materials
-        const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c27d, roughness: 0.65 });
-        const shirtMat = new THREE.MeshStandardMaterial({
-          color: shirtHex || (isPlayer ? 0xf8fafc : 0x991b1b),
-          roughness: 0.75
-        });
-        const tieMat = new THREE.MeshStandardMaterial({ color: isPlayer ? 0xb91c1c : 0x1e293b, roughness: 0.7 });
-        const pantsMat = new THREE.MeshStandardMaterial({
-          color: isPlayer ? 0x1e3a5f : 0x334155,
-          roughness: 0.85
-        });
-        const bootMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.7 });
-        const gloveMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.8 });
-        const hairMat = new THREE.MeshStandardMaterial({ color: 0x27272a, roughness: 0.85 });
-        const backpackMat = new THREE.MeshStandardMaterial({ color: 0x57534e, roughness: 0.85 });
-        const strapMat = new THREE.MeshStandardMaterial({ color: 0x1c1917, roughness: 0.8 });
-
-        // Armor & Slingshot Materials
-        const helmetMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.65, roughness: 0.35 });
-        const visorMat = new THREE.MeshStandardMaterial({ color: 0x090d16, metalness: 0.85, roughness: 0.2 });
-        const vestMat = new THREE.MeshStandardMaterial({ color: 0x292524, roughness: 0.75 });
-        const woodMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.7 });
-        const compoundMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.75, roughness: 0.25 });
-        const pouchMat = new THREE.MeshStandardMaterial({ color: 0x451a03, roughness: 0.9 });
-
-        // 1. Pelvis / Belt (y = 0.82)
-        const pelvis = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.18, 0.28), pantsMat);
-        pelvis.position.set(0, 0.82, 0);
-        pelvis.castShadow = true;
-        bodyGroup.add(pelvis);
-
-        const belt = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.06, 0.3), strapMat);
-        belt.position.set(0, 0.9, 0);
-        bodyGroup.add(belt);
-
-        // 2. Torso & Tie (y = 0.91 .. 1.56)
         const torsoGroup = new THREE.Group();
         torsoGroup.position.set(0, 0.91, 0);
         bodyGroup.add(torsoGroup);
+        torsoGroup.add(mesh(torsoGeo(shirt, tie), R.cloth, true));
 
-        const torsoMesh = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.64, 0.28), shirtMat);
-        torsoMesh.position.set(0, 0.32, 0);
-        torsoMesh.castShadow = true;
-        torsoMesh.receiveShadow = true;
-        torsoGroup.add(torsoMesh);
-
-        // PUBG iconic tie on front shirt
-        const tie = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.38, 0.02), tieMat);
-        tie.position.set(0, 0.36, -0.145);
-        torsoGroup.add(tie);
-
-        // Tactical Backpack on Back (+z is back in local character space, -z is facing forward)
-        const backpack = new THREE.Group();
-        const bpMain = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.48, 0.2), backpackMat);
-        bpMain.position.set(0, 0.34, 0.22);
-        bpMain.castShadow = true;
-        backpack.add(bpMain);
-        const bpPocket = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.24, 0.08), strapMat);
-        bpPocket.position.set(0, 0.26, 0.34);
-        backpack.add(bpPocket);
-        torsoGroup.add(backpack);
-
-        // 3D Tactical Level-2 Armor Vest (toggled when vest > 0)
-        const vestMesh = new THREE.Group();
-        const vestBody = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.54, 0.33), vestMat);
-        vestBody.position.set(0, 0.33, 0);
-        vestBody.castShadow = true;
-        vestMesh.add(vestBody);
-        // Pouches on front of vest
-        for (let i = -1; i <= 1; i++) {
-          const mag = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.16, 0.06), strapMat);
-          mag.position.set(i * 0.14, 0.2, -0.18);
-          vestMesh.add(mag);
-        }
+        const vestMesh = mesh(vestGeo(), R.cloth, true);
         vestMesh.visible = false;
         torsoGroup.add(vestMesh);
 
-        // 3. Neck & Head (5-head-tall proportion: head height ~0.40, total height ~2.05m)
         const headGroup = new THREE.Group();
         headGroup.position.set(0, 0.66, 0);
         torsoGroup.add(headGroup);
+        headGroup.add(mesh(headGeo(), R.cloth, true));
 
-        const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.1, 0.1, 8), skinMat);
-        neck.position.set(0, 0.04, 0);
-        headGroup.add(neck);
-
-        const headBox = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.38, 0.36), skinMat);
-        headBox.position.set(0, 0.25, 0);
-        headBox.castShadow = true;
-        headGroup.add(headBox);
-
-        // Tactical Goggles / Eyes on front (-z)
-        const goggleFrame = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.09, 0.04), strapMat);
-        goggleFrame.position.set(0, 0.27, -0.175);
-        headGroup.add(goggleFrame);
-
-        const hairCap = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.12, 0.38), hairMat);
-        hairCap.position.set(0, 0.42, 0.01);
-        headGroup.add(hairCap);
-
-        // 3D Spetsnaz / Tactical Level-3 Welder Helmet (toggled when helmet > 0)
         const helmetMesh = new THREE.Group();
-        const dome = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.32, 0.42), helmetMat);
-        dome.position.set(0, 0.32, 0);
-        dome.castShadow = true;
-        helmetMesh.add(dome);
-        const faceShield = new THREE.Mesh(new THREE.BoxGeometry(0.39, 0.22, 0.05), visorMat);
-        faceShield.position.set(0, 0.25, -0.2);
-        helmetMesh.add(faceShield);
-        const visorSlit = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.04, 0.06), new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
-        visorSlit.position.set(0, 0.27, -0.21);
-        helmetMesh.add(visorSlit);
+        helmetMesh.add(mesh(helmetGeo(), R.metal, true));
+        helmetMesh.add(mesh(visorGlowGeo(), R.glow));
         helmetMesh.visible = false;
         headGroup.add(helmetMesh);
 
-        // 4. Left & Right Articulated Arms (with Shoulder Pivots)
+        // 팔: 어깨 회전축(pivot) → 팔꿈치(elbow) → 손(hand)
         function createArm(isLeft) {
           const pivot = new THREE.Group();
           pivot.position.set(isLeft ? -0.34 : 0.34, 0.58, 0);
-
-          const shoulder = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.22, 0.16), shirtMat);
-          shoulder.position.set(0, -0.09, 0);
-          shoulder.castShadow = true;
-          pivot.add(shoulder);
-
-          const forearm = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.3, 0.13), skinMat);
-          forearm.position.set(0, -0.32, 0);
-          forearm.castShadow = true;
-          pivot.add(forearm);
-
-          const hand = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.13, 0.14), gloveMat);
-          hand.position.set(0, -0.5, 0);
-          pivot.add(hand);
-
+          pivot.add(mesh(upperArmGeo(shirt), R.cloth, true));
+          const elbow = new THREE.Group();
+          elbow.position.set(0, -0.25, 0);
+          pivot.add(elbow);
+          elbow.add(mesh(forearmGeo(isLeft), R.cloth, true));
+          const hand = new THREE.Object3D();
+          hand.position.set(0, -0.24, 0);
+          elbow.add(hand);
           torsoGroup.add(pivot);
-          return { pivot, hand };
+          return { pivot, elbow, hand };
         }
         const leftArm = createArm(true);
         const rightArm = createArm(false);
 
-        // 5. 3D Slingshot Rig mounted on Left Hand + Dynamic Elastic Bands to Right Hand
+        // 새총 (왼손)
         const slingGroup = new THREE.Group();
-        slingGroup.position.set(0, -0.52, -0.08);
-        // Orient slingshot upright when left arm is raised forward
+        slingGroup.position.set(0, -0.27, -0.08);
         slingGroup.rotation.x = -Math.PI / 2;
-        leftArm.pivot.add(slingGroup);
-
-        const sHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.04, 0.26, 8), woodMat);
-        sHandle.position.set(0, -0.1, 0);
-        slingGroup.add(sHandle);
-
-        const sLeftFork = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.03, 0.22, 8), woodMat);
-        sLeftFork.position.set(-0.09, 0.08, 0);
-        sLeftFork.rotation.z = 0.42;
-        slingGroup.add(sLeftFork);
-
-        const sRightFork = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.03, 0.22, 8), woodMat);
-        sRightFork.position.set(0.09, 0.08, 0);
-        sRightFork.rotation.z = -0.42;
-        slingGroup.add(sRightFork);
+        leftArm.elbow.add(slingGroup);
+        const sFrame = mesh(slFrameGeo(false), R.cloth);
+        sFrame.userData.compound = false;
+        slingGroup.add(sFrame);
 
         const tipLeft = new THREE.Object3D();
         tipLeft.position.set(-0.14, 0.18, 0);
         slingGroup.add(tipLeft);
-
         const tipRight = new THREE.Object3D();
         tipRight.position.set(0.14, 0.18, 0);
         slingGroup.add(tipRight);
 
-        const pouchMesh = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.08, 0.08), pouchMat);
+        const pouchMesh = mesh(pouchGeo(), R.leather);
         root.add(pouchMesh);
-
-        const bandMat = new THREE.LineBasicMaterial({ color: 0xfbbf24, linewidth: 2 });
-        const bandGeoL = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
-        const bandGeoR = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
-        const bandLineL = new THREE.Line(bandGeoL, bandMat);
-        const bandLineR = new THREE.Line(bandGeoR, bandMat);
+        const bandLineL = mesh(bandGeo(), R.band);
+        const bandLineR = mesh(bandGeo(), R.band);
         root.add(bandLineL);
         root.add(bandLineR);
 
-        // 6. Left & Right Articulated Legs (with Hip Pivots + Tactical Boots + Knee Pads)
+        // 다리: 엉덩이 회전축(pivot) → 무릎(knee)
         function createLeg(isLeft) {
           const pivot = new THREE.Group();
           pivot.position.set(isLeft ? -0.13 : 0.13, 0.78, 0);
-
-          const thigh = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.38, 0.2), pantsMat);
-          thigh.position.set(0, -0.19, 0);
-          thigh.castShadow = true;
-          pivot.add(thigh);
-
-          const kneePad = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.1, 0.05), strapMat);
-          kneePad.position.set(0, -0.36, -0.09);
-          pivot.add(kneePad);
-
-          const shin = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.28, 0.18), pantsMat);
-          shin.position.set(0, -0.5, 0);
-          shin.castShadow = true;
-          pivot.add(shin);
-
-          const boot = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.16, 0.26), bootMat);
-          boot.position.set(0, -0.7, -0.03);
-          boot.castShadow = true;
-          pivot.add(boot);
-
+          pivot.add(mesh(thighGeo(pants, isLeft), R.cloth, true));
+          const knee = new THREE.Group();
+          knee.position.set(0, -0.38, 0);
+          pivot.add(knee);
+          knee.add(mesh(shinGeo(pants), R.cloth, true));
           bodyGroup.add(pivot);
-          return { pivot };
+          return { pivot, knee };
         }
         const leftLeg = createLeg(true);
         const rightLeg = createLeg(false);
 
-        // 6B. 3D Melee Weapons in Right Hand (Pan, Crowbar, Machete) + Rear Hip Pan Shield!
+        // 근접 무기 (오른손) + 엉덩이에 매단 프라이팬
         const meleeHandGroup = new THREE.Group();
-        meleeHandGroup.position.set(0, -0.5, -0.05);
+        meleeHandGroup.position.set(0, -0.25, -0.05);
         meleeHandGroup.rotation.x = -Math.PI / 2;
-        rightArm.pivot.add(meleeHandGroup);
+        rightArm.elbow.add(meleeHandGroup);
+        const panHandMesh = mesh(panGeo(), R.metal, true);
+        const crowbarHandMesh = mesh(crowbarGeo(), R.metal, true);
+        const macheteHandMesh = mesh(macheteGeo(), R.metal, true);
+        [panHandMesh, crowbarHandMesh, macheteHandMesh].forEach(m => { m.visible = false; meleeHandGroup.add(m); });
 
-        const castIronMat = new THREE.MeshStandardMaterial({ color: 0x18181b, metalness: 0.8, roughness: 0.3 });
-        const redCrowMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, metalness: 0.5, roughness: 0.4 });
-        const bladeSteelMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.2 });
-
-        function buildPanMesh() {
-          const g = new THREE.Group();
-          const panBody = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.19, 0.05, 14), castIronMat);
-          panBody.rotation.x = Math.PI / 2;
-          panBody.position.set(0, 0.34, 0);
-          g.add(panBody);
-          const panInner = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.17, 0.055, 14), new THREE.MeshStandardMaterial({ color: 0x090d16, roughness: 0.6 }));
-          panInner.rotation.x = Math.PI / 2;
-          panInner.position.set(0, 0.34, 0.005);
-          g.add(panInner);
-          const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.025, 0.24, 8), castIronMat);
-          handle.position.set(0, 0.1, 0);
-          g.add(handle);
-          return g;
-        }
-
-        function buildCrowbarMesh() {
-          const g = new THREE.Group();
-          const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.54, 8), redCrowMat);
-          shaft.position.set(0, 0.22, 0);
-          g.add(shaft);
-          const hook = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.04, 0.04), bladeSteelMat);
-          hook.position.set(0.05, 0.48, 0);
-          hook.rotation.z = -0.35;
-          g.add(hook);
-          return g;
-        }
-
-        function buildMacheteMesh() {
-          const g = new THREE.Group();
-          const grip = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.16, 0.055), woodMat);
-          grip.position.set(0, 0.04, 0);
-          g.add(grip);
-          const blade = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.46, 0.09), bladeSteelMat);
-          blade.position.set(0, 0.34, -0.01);
-          g.add(blade);
-          return g;
-        }
-
-        const panHandMesh = buildPanMesh();
-        const crowbarHandMesh = buildCrowbarMesh();
-        const macheteHandMesh = buildMacheteMesh();
-        panHandMesh.visible = false;
-        crowbarHandMesh.visible = false;
-        macheteHandMesh.visible = false;
-        meleeHandGroup.add(panHandMesh);
-        meleeHandGroup.add(crowbarHandMesh);
-        meleeHandGroup.add(macheteHandMesh);
-
-        // PUBG Iconic Rear Hip Pan (hangs on pelvis back when pan is owned & not actively swung!)
-        const hipPanMesh = buildPanMesh();
+        const hipPanMesh = mesh(panGeo(), R.metal);
         hipPanMesh.scale.setScalar(0.95);
         hipPanMesh.position.set(0.14, 0.72, 0.18);
         hipPanMesh.rotation.set(0.2, 0, 2.5);
         hipPanMesh.visible = false;
         bodyGroup.add(hipPanMesh);
 
-        // 7. 3D Glider Parachute Canopy for PUBG Drop Phase
+        // 낙하산
         const parachuteGroup = new THREE.Group();
-        const canopyMat = new THREE.MeshStandardMaterial({
-          color: isPlayer ? 0xf59e0b : 0x38bdf8, roughness: 0.7, side: THREE.DoubleSide
-        });
-        const canopy = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.22, 1.5), canopyMat);
-        canopy.position.set(0, 3.3, 0);
+        const canopy = mesh(canopyGeo(isPlayer ? 0xf59e0b : 0x38bdf8), R.clothDouble);
+        canopy.position.y = 2.42;
         parachuteGroup.add(canopy);
-        const cordMat = new THREE.LineBasicMaterial({ color: 0xe2e8f0 });
-        [[-1.1, -0.5], [1.1, -0.5], [-1.1, 0.5], [1.1, 0.5]].forEach(([cx, cz]) => {
-          const cg = new THREE.BufferGeometry().setFromPoints([
-            new THREE.Vector3(cx * 0.25, 1.4, 0),
-            new THREE.Vector3(cx, 3.2, cz)
-          ]);
-          parachuteGroup.add(new THREE.Line(cg, cordMat));
-        });
+        parachuteGroup.add(new THREE.LineSegments(
+          cordsGeo('char', [new THREE.Vector3(-0.2, 1.5, 0.05), new THREE.Vector3(0.2, 1.5, 0.05)], 1.45, 0.72, 3.15, 8), R.cord));
         parachuteGroup.visible = false;
         root.add(parachuteGroup);
 
@@ -2035,16 +2250,12 @@ MultiKit.VERSION = MK_VERSION;
           rightLeg,
           helmetMesh,
           vestMesh,
-          sHandle,
-          sLeftFork,
-          sRightFork,
+          sFrame,
           tipLeft,
           tipRight,
           pouchMesh,
           bandLineL,
           bandLineR,
-          woodMat,
-          compoundMat,
           walkPhase: Math.random() * 10
         };
       }
@@ -2052,6 +2263,20 @@ MultiKit.VERSION = MK_VERSION;
       const _tmpV1 = new THREE.Vector3();
       const _tmpV2 = new THREE.Vector3();
       const _tmpV3 = new THREE.Vector3();
+      const _bandEnd = new THREE.Vector3();
+      const _bandDir = new THREE.Vector3();
+      const _bandUp = new THREE.Vector3(0, 1, 0);
+      const _q1 = new THREE.Quaternion();
+      const _q2 = new THREE.Quaternion();
+
+      // 고무줄 원기둥을 a → b 로 늘려 놓음 (캐릭터 root 기준 좌표)
+      function setBand(band, a, b) {
+        _bandDir.subVectors(b, a);
+        const len = Math.max(1e-4, _bandDir.length());
+        band.position.copy(a);
+        band.scale.set(1, len, 1);
+        band.quaternion.setFromUnitVectors(_bandUp, _bandDir.multiplyScalar(1 / len));
+      }
 
       function animateTacticalCharacter(rig, dt, opts) {
         if (!rig || !rig.root.visible) return;
@@ -2061,6 +2286,7 @@ MultiKit.VERSION = MK_VERSION;
           rollTimer = 0, helmet = 0, vest = 0, bandTier = 0, inBush = false,
           dropState = 'GROUND', meleeType = 'fist', weaponMode = 'slingshot', meleeSwing = 0
         } = opts;
+        const LA = rig.leftArm, RA = rig.rightArm, LL = rig.leftLeg, RL = rig.rightLeg;
 
         rig.root.position.copy(pos);
         rig.root.rotation.y = facingYaw;
@@ -2077,55 +2303,74 @@ MultiKit.VERSION = MK_VERSION;
         rig.pouchMesh.visible = hasSlingshot;
         rig.bandLineL.visible = hasSlingshot;
         rig.bandLineR.visible = hasSlingshot;
-        if (hasSlingshot) {
-          const fMat = bandTier === 2 ? rig.compoundMat : rig.woodMat;
-          rig.sHandle.material = fMat;
-          rig.sLeftFork.material = fMat;
-          rig.sRightFork.material = fMat;
+        if (hasSlingshot && rig.sFrame.userData.compound !== (bandTier === 2)) {
+          // 컴파운드 새총: 금속 프레임 + 손목 지지대 모양으로 바꿔 끼움
+          const comp = bandTier === 2;
+          rig.sFrame.userData.compound = comp;
+          rig.sFrame.geometry = slFrameGeo(comp);
+          rig.sFrame.material = comp ? M().metal : M().cloth;
         }
         rig.parachuteGroup.visible = (dropState === 'PARACHUTE');
 
         if (dropState === 'FREEFALL') {
+          const t = performance.now() * 0.02;
           rig.bodyGroup.rotation.x = Math.PI * 0.42;
           rig.bodyGroup.position.y = 0.5;
-          rig.leftArm.pivot.rotation.set(0.4, 0, 1.15);
-          rig.rightArm.pivot.rotation.set(0.4, 0, -1.15);
-          rig.leftLeg.pivot.rotation.x = 0.35 + Math.sin(performance.now() * 0.02) * 0.15;
-          rig.rightLeg.pivot.rotation.x = -0.35 - Math.sin(performance.now() * 0.02) * 0.15;
+          LA.pivot.rotation.set(0.4, 0, 1.15);
+          RA.pivot.rotation.set(0.4, 0, -1.15);
+          LA.elbow.rotation.x = 0.35;
+          RA.elbow.rotation.x = 0.35;
+          LL.pivot.rotation.x = 0.35 + Math.sin(t) * 0.15;
+          RL.pivot.rotation.x = -0.35 - Math.sin(t) * 0.15;
+          LL.knee.rotation.x = -0.5;
+          RL.knee.rotation.x = -0.3;
           return;
         } else if (dropState === 'PARACHUTE') {
           rig.bodyGroup.rotation.x = 0.12;
           rig.bodyGroup.position.y = 0.1;
-          rig.leftArm.pivot.rotation.set(Math.PI * 0.88, 0, 0.18);
-          rig.rightArm.pivot.rotation.set(Math.PI * 0.88, 0, -0.18);
-          rig.leftLeg.pivot.rotation.x = 0.18;
-          rig.rightLeg.pivot.rotation.x = -0.12;
+          LA.pivot.rotation.set(Math.PI * 0.88, 0, 0.18);
+          RA.pivot.rotation.set(Math.PI * 0.88, 0, -0.18);
+          LA.elbow.rotation.x = 0.45;
+          RA.elbow.rotation.x = 0.45;
+          LL.pivot.rotation.x = 0.18;
+          RL.pivot.rotation.x = -0.12;
+          LL.knee.rotation.x = -0.35;
+          RL.knee.rotation.x = -0.2;
           return;
         }
 
         // Bush Stealth scale crouch
         rig.bodyGroup.scale.setScalar(inBush ? 0.88 : 1.0);
 
-        // 360-degree forward somersault during tactical dodge roll
+        // 360-degree forward somersault during tactical dodge roll (무릎을 접어 몸을 웅크림)
         if (rollTimer > 0) {
           const progress = 1 - (rollTimer / 0.36);
           rig.bodyGroup.rotation.x = -progress * Math.PI * 2;
           rig.bodyGroup.position.y = 0.25;
+          LL.pivot.rotation.x = 1.2;
+          RL.pivot.rotation.x = 1.2;
+          LL.knee.rotation.x = -1.6;
+          RL.knee.rotation.x = -1.6;
         } else {
           rig.bodyGroup.rotation.x = 0;
         }
 
-        // Procedural Walk Cycle (legs & torso bobbing)
+        // Procedural Walk Cycle (다리 앞뒤 + 앞으로 내딛는 다리의 무릎 굽힘 + 몸 흔들림)
         if (isMoving && rollTimer <= 0) {
           rig.walkPhase += dt * 11.5;
           const sw = Math.sin(rig.walkPhase);
-          rig.leftLeg.pivot.rotation.x = sw * 0.68;
-          rig.rightLeg.pivot.rotation.x = -sw * 0.68;
-          rig.bodyGroup.position.y = Math.abs(Math.cos(rig.walkPhase)) * 0.07;
+          const cw = Math.cos(rig.walkPhase);
+          LL.pivot.rotation.x = sw * 0.68;
+          RL.pivot.rotation.x = -sw * 0.68;
+          LL.knee.rotation.x = -(0.12 + Math.max(0, cw) * 0.95);
+          RL.knee.rotation.x = -(0.12 + Math.max(0, -cw) * 0.95);
+          rig.bodyGroup.position.y = Math.abs(cw) * 0.07;
           rig.torsoGroup.rotation.z = sw * 0.035;
         } else if (rollTimer <= 0) {
-          rig.leftLeg.pivot.rotation.x *= 0.82;
-          rig.rightLeg.pivot.rotation.x *= 0.82;
+          LL.pivot.rotation.x *= 0.82;
+          RL.pivot.rotation.x *= 0.82;
+          LL.knee.rotation.x = LL.knee.rotation.x * 0.82 - 0.05 * 0.18;
+          RL.knee.rotation.x = RL.knee.rotation.x * 0.82 - 0.05 * 0.18;
           rig.bodyGroup.position.y *= 0.82;
           rig.torsoGroup.rotation.z *= 0.82;
         }
@@ -2136,37 +2381,45 @@ MultiKit.VERSION = MK_VERSION;
         // Upper-body Melee Swing OR Slingshot Aiming Pose
         if (meleeSwing > 0) {
           const prog = 1 - (meleeSwing / 0.34);
-          rig.rightArm.pivot.rotation.x = Math.PI * 0.78 - prog * 1.65;
-          rig.rightArm.pivot.rotation.y = -0.5 + prog * 1.1;
-          rig.rightArm.pivot.rotation.z = -0.35;
-          rig.leftArm.pivot.rotation.x = 0.35;
+          RA.pivot.rotation.x = Math.PI * 0.78 - prog * 1.65;
+          RA.pivot.rotation.y = -0.5 + prog * 1.1;
+          RA.pivot.rotation.z = -0.35;
+          RA.elbow.rotation.x = 0.25 + Math.sin(prog * Math.PI) * 0.45;
+          LA.pivot.rotation.x = 0.35;
+          LA.elbow.rotation.x = 0.7;
           rig.torsoGroup.rotation.y = 0.45 - prog * 0.95;
         } else if (isCharging && hasSlingshot) {
           const tremor = overchargeTime > 1.2 ? (Math.random() - 0.5) * 0.05 : 0;
           // Left arm extends straight forward holding the Y-frame
-          rig.leftArm.pivot.rotation.x = Math.PI / 2 + aimPitch * 0.85 + tremor;
-          rig.leftArm.pivot.rotation.y = -0.16;
-          rig.leftArm.pivot.rotation.z = 0;
+          LA.pivot.rotation.x = Math.PI / 2 + aimPitch * 0.85 + tremor;
+          LA.pivot.rotation.y = -0.16;
+          LA.pivot.rotation.z = 0;
+          LA.elbow.rotation.x = 0.04;
 
-          // Right arm pulls the leather pouch back toward the cheek proportional to chargePower
-          rig.rightArm.pivot.rotation.x = Math.PI / 2 + aimPitch * 0.85 - chargePower * 0.62 + tremor;
-          rig.rightArm.pivot.rotation.y = 0.22 + chargePower * 0.35;
-          rig.rightArm.pivot.rotation.z = -0.18;
+          // Right arm pulls the leather pouch back toward the cheek (팔꿈치를 접으며 당김)
+          RA.pivot.rotation.x = Math.PI / 2 + aimPitch * 0.85 - chargePower * 0.5 + tremor;
+          RA.pivot.rotation.y = 0.22 + chargePower * 0.3;
+          RA.pivot.rotation.z = -0.18;
+          RA.elbow.rotation.x = 0.35 + chargePower * 1.25;
           rig.torsoGroup.rotation.y = -0.28 * chargePower;
         } else {
           const sw = isMoving ? Math.sin(rig.walkPhase) : 0;
-          // Ready tactical stance holding slingshot at hip/chest
-          rig.leftArm.pivot.rotation.x = 0.45 - sw * 0.38;
-          rig.leftArm.pivot.rotation.y = -0.1;
-          rig.leftArm.pivot.rotation.z = 0.08;
+          // Ready tactical stance holding slingshot at hip/chest (팔꿈치를 살짝 굽힘)
+          LA.pivot.rotation.x = 0.45 - sw * 0.38;
+          LA.pivot.rotation.y = -0.1;
+          LA.pivot.rotation.z = 0.08;
+          LA.elbow.rotation.x = hasSlingshot ? 0.75 : 0.35 + Math.max(0, -sw) * 0.3;
 
-          rig.rightArm.pivot.rotation.x = 0.35 + sw * 0.38;
-          rig.rightArm.pivot.rotation.y = 0.1;
-          rig.rightArm.pivot.rotation.z = -0.08;
+          RA.pivot.rotation.x = 0.35 + sw * 0.38;
+          RA.pivot.rotation.y = 0.1;
+          RA.pivot.rotation.z = -0.08;
+          RA.elbow.rotation.x = showMeleeInHand ? 0.55 : 0.35 + Math.max(0, sw) * 0.3;
           rig.torsoGroup.rotation.y *= 0.85;
         }
 
-        // Update world matrices to compute 3D Elastic Band endpoints in rig.root local space
+        if (!hasSlingshot) return;
+
+        // 고무줄 끝점 (root 기준): 양 갈래 끝 → 가죽 주머니
         rig.root.updateMatrixWorld(true);
         rig.tipLeft.getWorldPosition(_tmpV1);
         rig.tipRight.getWorldPosition(_tmpV2);
@@ -2174,23 +2427,245 @@ MultiKit.VERSION = MK_VERSION;
         rig.root.worldToLocal(_tmpV2);
 
         if (isCharging) {
-          rig.rightArm.hand.getWorldPosition(_tmpV3);
+          RA.hand.getWorldPosition(_tmpV3);
           rig.root.worldToLocal(_tmpV3);
         } else {
           _tmpV3.addVectors(_tmpV1, _tmpV2).multiplyScalar(0.5);
           _tmpV3.z += 0.05;
         }
         rig.pouchMesh.position.copy(_tmpV3);
+        // 주머니는 새총 방향에 맞춰 돌림 (root 기준 회전 = root⁻¹ · 새총)
+        rig.root.getWorldQuaternion(_q1).invert();
+        rig.slingGroup.getWorldQuaternion(_q2);
+        rig.pouchMesh.quaternion.copy(_q1.multiply(_q2));
 
-        const posL = rig.bandLineL.geometry.attributes.position;
-        posL.setXYZ(0, _tmpV1.x, _tmpV1.y, _tmpV1.z);
-        posL.setXYZ(1, _tmpV3.x - 0.03, _tmpV3.y, _tmpV3.z);
-        posL.needsUpdate = true;
+        _bandEnd.set(_tmpV3.x - 0.035, _tmpV3.y, _tmpV3.z);
+        setBand(rig.bandLineL, _tmpV1, _bandEnd);
+        _bandEnd.set(_tmpV3.x + 0.035, _tmpV3.y, _tmpV3.z);
+        setBand(rig.bandLineR, _tmpV2, _bandEnd);
+      }
 
-        const posR = rig.bandLineR.geometry.attributes.position;
-        posR.setXYZ(0, _tmpV2.x, _tmpV2.y, _tmpV2.z);
-        posR.setXYZ(1, _tmpV3.x + 0.03, _tmpV3.y, _tmpV3.z);
-        posR.needsUpdate = true;
+      // ==========================================
+      // 아이템 · 보급 상자 · 전리품 상자 · 수송기 모형
+      // ==========================================
+      const LOOT_RING_COLORS = {
+        pebble: 0xd6d3d1, pan: 0xfacc15, crowbar: 0xef4444, machete: 0x2dd4bf, slingshot: 0xfb923c, steel: 0x38bdf8,
+        smoke: 0xcbd5e1, bomb: 0xfb7185, medkit: 0x34d399, helmet: 0xfbbf24, vest: 0xa78bfa, band: 0xf472b6
+      };
+
+      // 탄·회복 아이템 모양 (바닥이 y=0)
+      function lootPropGeo(type) {
+        return cachedGeo(`lootprop:${type}`, () => {
+          switch (type) {
+            case 'pebble': // 가죽 주머니 + 끈 + 자갈
+              return mergeParts([
+                { g: SPH(0.2, 14, 10), c: 0x7c4a21, p: [0, 0.17, 0], s: [1.05, 0.85, 1] },
+                { g: CYL(0.07, 0.11, 0.1, 12), c: 0x6b3f1c, p: [0, 0.35, 0] },
+                { g: new THREE.TorusGeometry(0.078, 0.014, 6, 16), c: 0xd6b36a, p: [0, 0.33, 0], r: [Math.PI / 2, 0, 0] },
+                { g: new THREE.DodecahedronGeometry(0.06), c: 0xa8a29e, p: [0.2, 0.05, -0.1] },
+                { g: new THREE.DodecahedronGeometry(0.05), c: 0x78716c, p: [-0.18, 0.04, -0.12] },
+                { g: new THREE.DodecahedronGeometry(0.055), c: 0xd6d3d1, p: [0.05, 0.045, -0.22] }
+              ]);
+            case 'steel': // 쇠구슬 통
+              return mergeParts([
+                { g: CYL(0.17, 0.17, 0.11, 20), c: 0x475569, p: [0, 0.055, 0] },
+                { g: CYL(0.176, 0.176, 0.025, 20), c: 0x334155, p: [0, 0.115, 0] },
+                { g: SPH(0.05, 12, 8), c: 0xbae6fd, p: [-0.06, 0.17, 0.03] },
+                { g: SPH(0.05, 12, 8), c: 0xbae6fd, p: [0.06, 0.17, -0.02] },
+                { g: SPH(0.05, 12, 8), c: 0xbae6fd, p: [0.0, 0.17, 0.08] },
+                { g: SPH(0.05, 12, 8), c: 0xe0f2fe, p: [0.0, 0.245, 0.02] }
+              ]);
+            case 'smoke': // 연막 깡통 (안전 손잡이 + 핀)
+              return mergeParts([
+                { g: CYL(0.09, 0.09, 0.34, 18), c: 0x6b7280, p: [0, 0.17, 0] },
+                { g: CYL(0.093, 0.093, 0.05, 18), c: 0xf8fafc, p: [0, 0.22, 0] },
+                { g: CYL(0.07, 0.09, 0.05, 18), c: 0x374151, p: [0, 0.365, 0] },
+                { g: BOX(0.03, 0.15, 0.03), c: 0x9ca3af, p: [0.09, 0.3, 0], r: [0, 0, -0.15] },
+                { g: new THREE.TorusGeometry(0.035, 0.008, 6, 14), c: 0xd1d5db, p: [-0.05, 0.42, 0] }
+              ]);
+            case 'bomb': // 폭죽 묶음 + 노란 테이프 + 심지
+              return mergeParts([
+                { g: CYL(0.05, 0.05, 0.3, 14), c: 0xdc2626, p: [-0.055, 0.15, 0] },
+                { g: CYL(0.05, 0.05, 0.3, 14), c: 0xb91c1c, p: [0.055, 0.15, 0] },
+                { g: CYL(0.05, 0.05, 0.3, 14), c: 0xef4444, p: [0, 0.15, -0.09] },
+                { g: CYL(0.118, 0.118, 0.05, 16), c: 0xfacc15, p: [0, 0.22, -0.03] },
+                { g: CYL(0.118, 0.118, 0.05, 16), c: 0xfacc15, p: [0, 0.08, -0.03] },
+                { g: CYL(0.008, 0.008, 0.12, 6), c: 0x3f3f46, p: [-0.02, 0.35, -0.03], r: [0, 0, 0.4] },
+                { g: SPH(0.024, 8, 6), c: 0xfbbf24, p: [-0.045, 0.41, -0.03] }
+              ]);
+            case 'medkit': // 구급 상자 (적십자 + 손잡이)
+            default:
+              return mergeParts([
+                { g: RB(0.44, 0.26, 0.3, 0.04), c: 0xf8fafc, p: [0, 0.13, 0] },
+                { g: BOX(0.452, 0.03, 0.312), c: 0xcbd5e1, p: [0, 0.13, 0] },
+                { g: BOX(0.16, 0.012, 0.05), c: 0xdc2626, p: [0, 0.262, 0] },
+                { g: BOX(0.05, 0.012, 0.16), c: 0xdc2626, p: [0, 0.262, 0] },
+                { g: BOX(0.12, 0.035, 0.012), c: 0xdc2626, p: [0, 0.2, -0.152] },
+                { g: BOX(0.035, 0.1, 0.012), c: 0xdc2626, p: [0, 0.2, -0.152] },
+                { g: BOX(0.12, 0.035, 0.012), c: 0xdc2626, p: [0, 0.2, 0.152] },
+                { g: BOX(0.035, 0.1, 0.012), c: 0xdc2626, p: [0, 0.2, 0.152] },
+                { g: new THREE.TorusGeometry(0.055, 0.012, 6, 12, Math.PI), c: 0x334155, p: [0, 0.26, 0] }
+              ]);
+          }
+        });
+      }
+
+      // 아이템 모형: 종류마다 모든 조각을 한 지오메트리로 합침 (그리기 호출 1번). 바닥이 y≈0
+      function lootGeo(type) {
+        return cachedGeo(`loot:${type}`, () => {
+          if (type === 'slingshot' || type === 'band') {
+            // 세워 둔 새총 + 늘어진 고무줄 + 가죽 주머니
+            const comp = type === 'band';
+            const band = (a, b) => {
+              const d = new THREE.Vector3().subVectors(b, a);
+              const len = d.length();
+              const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+              return { g: CYL(0.011, 0.011, len, 6).translate(0, len / 2, 0), c: 0xf59e0b, p: [a.x, a.y, a.z], q };
+            };
+            const g = mergeParts([
+              { g: slFrameGeo(comp).clone() },
+              band(new THREE.Vector3(-0.14, 0.18, 0), new THREE.Vector3(-0.035, 0.09, 0.07)),
+              band(new THREE.Vector3(0.14, 0.18, 0), new THREE.Vector3(0.035, 0.09, 0.07)),
+              { g: RB(0.1, 0.065, 0.075, 0.025), c: 0x5b2a0e, p: [0, 0.09, 0.07] }
+            ]);
+            g.scale(1.9, 1.9, 1.9);
+            g.translate(0, 0.5, 0);
+            return g;
+          }
+          if (type === 'pan') return mergeParts([{ g: panGeo().clone(), p: [0, 0.12, 0], r: [0.25, 0, 0], s: 1.3 }]);
+          if (type === 'crowbar') return mergeParts([{ g: crowbarGeo().clone(), p: [0, 0.1, 0], r: [0, 0, 0.3], s: 1.45 }]);
+          if (type === 'machete') return mergeParts([{ g: macheteGeo().clone(), p: [0, 0.04, 0], r: [0, 0, 0.25], s: 1.4 }]);
+          if (type === 'helmet') {
+            return mergeParts([
+              { g: helmetGeo().clone(), p: [0, -0.15, 0], s: 1.25 },
+              { g: visorGlowGeo().clone(), c: 0x38bdf8, p: [0, -0.15, 0], s: 1.25 }
+            ]);
+          }
+          if (type === 'vest') return mergeParts([{ g: vestGeo().clone(), p: [0, -0.1, 0] }]);
+          return mergeParts([{ g: lootPropGeo(type).clone(), s: 1.25 }]);
+        });
+      }
+      function lootMat(type) {
+        const R = M();
+        return ['band', 'pan', 'crowbar', 'machete', 'helmet', 'steel', 'smoke'].includes(type) ? R.metal : R.cloth;
+      }
+
+      function lootRingMat(type) {
+        const R = M();
+        if (!R.lootRing[type]) {
+          R.lootRing[type] = share(new THREE.MeshBasicMaterial({
+            color: LOOT_RING_COLORS[type] || 0xe2e8f0, transparent: true, opacity: 0.6, depthWrite: false, side: THREE.DoubleSide
+          }));
+        }
+        return R.lootRing[type];
+      }
+      function lootRingGeo() {
+        return cachedGeo('lootRing', () => {
+          const g = new THREE.RingGeometry(0.42, 0.56, 32);
+          g.rotateX(-Math.PI / 2);
+          return g;
+        });
+      }
+      // 이름표 (가까이 갔을 때만 보임)
+      function lootLabelMat(type) {
+        const R = M();
+        if (!R.lootLabel[type]) {
+          R.lootLabel[type] = share(new THREE.SpriteMaterial({ map: lootTextures[type], transparent: true, depthWrite: false }));
+        }
+        return R.lootLabel[type];
+      }
+
+      // ── 보급 상자: 빨간 상자 + 흰 띠 + 금속 모서리, 줄무늬 낙하산 ──
+      function airdropCrateGeo() {
+        return cachedGeo('airdrop', () => {
+          const parts = [
+            { g: RB(1.5, 1.3, 1.5, 0.08), c: 0xb91c1c },
+            { g: BOX(1.53, 0.14, 1.53), c: 0xf8fafc, p: [0, 0.3, 0] },
+            { g: BOX(1.53, 0.14, 1.53), c: 0xf8fafc, p: [0, -0.3, 0] },
+            { g: BOX(1.54, 0.045, 0.14), c: 0x27272a, p: [0, 0.66, 0] },
+            { g: BOX(0.14, 0.045, 1.54), c: 0x27272a, p: [0, 0.66, 0] },
+            { g: BOX(0.6, 0.3, 0.02), c: 0xfbbf24, p: [0, 0, -0.765] },
+            { g: BOX(0.6, 0.3, 0.02), c: 0xfbbf24, p: [0, 0, 0.765] }
+          ];
+          for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+            parts.push({ g: BOX(0.13, 1.34, 0.13), c: 0x3f3f46, p: [sx * 0.71, 0, sz * 0.71] });
+          }
+          return mergeParts(parts);
+        });
+      }
+      function buildAirdropChute() {
+        const R = M();
+        const chute = new THREE.Group();
+        const canopy = new THREE.Mesh(canopyGeo(0xdc2626, true), R.clothDouble);
+        canopy.position.y = 2.6;
+        chute.add(canopy);
+        const corners = [];
+        for (const sx of [-1, 1]) for (const sz of [-1, 1]) corners.push(new THREE.Vector3(sx * 0.65, 0.68, sz * 0.65));
+        chute.add(new THREE.LineSegments(cordsGeo('airdrop', corners, 1.163, 1.163, 2.6 + 0.814, 8), R.cord));
+        return chute;
+      }
+
+      // ── 전리품 상자: 나무 판자 상자 + 뚜껑 + 금속 모서리 ──
+      function deathBoxGeo() {
+        return cachedGeo('deathbox', () => {
+          const parts = [
+            { g: RB(1.22, 0.62, 0.92, 0.04), c: 0x7c3f12, p: [0, -0.04, 0] },
+            { g: BOX(1.235, 0.05, 0.935), c: 0x5b2c0b, p: [0, -0.2, 0] },
+            { g: BOX(1.235, 0.05, 0.935), c: 0x5b2c0b, p: [0, 0.05, 0] },
+            { g: RB(1.28, 0.1, 0.98, 0.03), c: 0x5b2c0b, p: [0, 0.31, 0] },
+            { g: BOX(0.05, 0.06, 0.24), c: 0x27272a, p: [-0.635, 0.1, 0] },
+            { g: BOX(0.05, 0.06, 0.24), c: 0x27272a, p: [0.635, 0.1, 0] }
+          ];
+          for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+            parts.push({ g: BOX(0.08, 0.68, 0.08), c: 0x52525b, p: [sx * 0.6, -0.01, sz * 0.45] });
+          }
+          return mergeParts(parts);
+        });
+      }
+
+      // ── 수송기 (C-130 형태: 원통 동체 + 높은 날개 + 엔진 4개 + 도는 프로펠러) ──
+      function planeGeo() {
+        return cachedGeo('plane', () => {
+          const body = 0x5b6573, dark = 0x3b4350, glass = 0x0f172a, stripe = 0xf59e0b;
+          const parts = [
+            { g: CYL(1.55, 1.55, 12, 18), c: body, r: [Math.PI / 2, 0, 0] },
+            { g: SPH(1.55, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2), c: body, p: [0, 0, -6], r: [-Math.PI / 2, 0, 0], s: [1, 1.35, 1] },
+            { g: CYL(0.45, 1.55, 5, 18), c: body, p: [0, 0.3, 8.45], r: [Math.PI / 2 + 0.12, 0, 0] },
+            { g: BOX(1.5, 0.05, 0.75), c: glass, p: [0, 1.02, -7.0], r: [0.72, 0, 0] },
+            { g: BOX(1.1, 0.05, 0.5), c: glass, p: [0, 0.62, -7.55], r: [1.05, 0, 0] },
+            { g: BOX(0.1, 0.45, 11.5), c: stripe, p: [1.53, 0.15, 0] },
+            { g: BOX(0.1, 0.45, 11.5), c: stripe, p: [-1.53, 0.15, 0] },
+            { g: RB(23, 0.32, 3.0, 0.12), c: dark, p: [0, 1.4, -0.6] },
+            { g: RB(0.28, 3.4, 2.8, 0.1), c: body, p: [0, 2.7, 9.6], r: [-0.25, 0, 0] },
+            { g: BOX(0.32, 0.55, 2.3), c: stripe, p: [0, 3.55, 9.9], r: [-0.25, 0, 0] },
+            { g: RB(8.5, 0.22, 1.9, 0.08), c: dark, p: [0, 0.95, 10.2] },
+            { g: RB(1.0, 0.7, 3.6, 0.2), c: dark, p: [-1.45, -1.15, 0.4] },
+            { g: RB(1.0, 0.7, 3.6, 0.2), c: dark, p: [1.45, -1.15, 0.4] }
+          ];
+          for (const x of [-7.3, -3.7, 3.7, 7.3]) {
+            parts.push({ g: CYL(0.42, 0.5, 2.8, 14), c: dark, p: [x, 0.95, -1.4], r: [Math.PI / 2, 0, 0] });
+            parts.push({ g: SPH(0.3, 12, 8), c: 0x9ca3af, p: [x, 0.95, -2.85], s: [1, 1, 1.4] });
+          }
+          return mergeParts(parts);
+        });
+      }
+      function buildPlaneModel() {
+        const R = M();
+        const g = new THREE.Group();
+        const body = new THREE.Mesh(planeGeo(), R.cloth);
+        body.castShadow = true;
+        g.add(body);
+        const blades = cachedGeo('propeller', () => mergeParts([
+          { g: RB(0.18, 3.2, 0.05, 0.02) },
+          { g: RB(3.2, 0.18, 0.05, 0.02) }
+        ]));
+        g.userData.props = [-7.3, -3.7, 3.7, 7.3].map(x => {
+          const pr = new THREE.Mesh(blades, R.prop);
+          pr.position.set(x, 0.95, -3.1);
+          g.add(pr);
+          return pr;
+        });
+        return g;
       }
 
       function createLootTexture(type) {
@@ -2383,12 +2858,8 @@ MultiKit.VERSION = MK_VERSION;
         projMats: {},
         trailMats: {},
         puffGeo: share(new THREE.SphereGeometry(1.6, 10, 10)),
-        deathBoxGeo: share(new THREE.BoxGeometry(1.25, 0.75, 0.95)),
         deathStripGeo: share(new THREE.BoxGeometry(1.28, 0.12, 0.98)),
         deathStripMat: share(new THREE.MeshBasicMaterial({ color: 0xfbbf24 })),
-        airdropGeo: share(new THREE.BoxGeometry(1.6, 1.4, 1.6)),
-        chuteGeo: share(new THREE.ConeGeometry(2.2, 1.2, 12, 1, true)),
-        chuteMat: share(new THREE.MeshStandardMaterial({ color: 0xf8fafc, side: THREE.DoubleSide }))
       };
       const PROJ_COLORS = { pebble: 0xd6d3d1, steel: 0x38bdf8, smoke: 0x94a3b8, bomb: 0xf43f5e };
       function particleMat(colorHex) {
@@ -2429,7 +2900,7 @@ MultiKit.VERSION = MK_VERSION;
         texs.forEach((t) => { if (!sharedRes.has(t)) t.dispose(); });
       }
       function disposeRig(rig) {
-        if (rig) disposeObject(rig.root, [rig.woodMat, rig.compoundMat]);
+        if (rig) disposeObject(rig.root);
       }
       function invalidateObstacleCaches() {
         netTallMeshes = null;
@@ -2600,20 +3071,8 @@ MultiKit.VERSION = MK_VERSION;
 
         // Slingshot is now integrated into the 3D character hands
 
-        // 3D C-130 Dropship Plane
-        planeMesh = new THREE.Group();
-        const pBodyMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.4, roughness: 0.6 });
-        const pWingMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.5, roughness: 0.5 });
-        planeMesh.add(new THREE.Mesh(new THREE.BoxGeometry(3.4, 2.8, 15), pBodyMat));
-        const pStripe = new THREE.Mesh(new THREE.BoxGeometry(3.5, 0.5, 14.5), new THREE.MeshBasicMaterial({ color: 0xf59e0b }));
-        pStripe.position.y = 0.2;
-        planeMesh.add(pStripe);
-        const pWings = new THREE.Mesh(new THREE.BoxGeometry(20, 0.35, 3.2), pWingMat);
-        pWings.position.set(0, 0.9, -0.5);
-        planeMesh.add(pWings);
-        const pTail = new THREE.Mesh(new THREE.BoxGeometry(0.4, 3.2, 2.6), pWingMat);
-        pTail.position.set(0, 2.2, 6.2);
-        planeMesh.add(pTail);
+        // 3D C-130 Dropship Plane (원통 동체 + 엔진 4개, 프로펠러는 updatePlane 에서 돌림)
+        planeMesh = buildPlaneModel();
         scene.add(planeMesh);
 
         // Blue Zone Cylinder
@@ -2730,14 +3189,13 @@ MultiKit.VERSION = MK_VERSION;
         sc.meshes.forEach(m => scene.remove(m));
         if (sc.material) sc.material.dispose();
       }
+      // 보급·전리품 상자 모형은 공유 자원이라 장면에서 떼어 내기만 함
       function removeAirdrop(a) {
         scene.remove(a.mesh);
-        if (a.mesh.material) a.mesh.material.dispose();
         if (a.chute) scene.remove(a.chute);
       }
       function removeDeathBox(db) {
         scene.remove(db.mesh);
-        if (db.mesh.material) db.mesh.material.dispose();
         if (db.beacon) scene.remove(db.beacon);
       }
 
@@ -3125,28 +3583,50 @@ MultiKit.VERSION = MK_VERSION;
       // ==========================================
       // 5. Entities: Player, Tactical Bots, Loot, Airdrops
       // ==========================================
-      function createBillboardSprite(tex, scaleW = 1.65, scaleH = 2.4) {
-        const mat = new THREE.SpriteMaterial({ map: tex, transparent: true });
-        const sp = new THREE.Sprite(mat);
-        sp.scale.set(scaleW, scaleH, 1);
-        return sp;
-      }
-
       function spawnLootAt(x, y, z, type, lid) {
-        const sp = createBillboardSprite(lootTextures[type], 1.15, 1.15);
-        sp.position.set(x, y + 0.65, z);
-        scene.add(sp);
+        const obj = new THREE.Group();
+        obj.position.set(x, y, z);
+        const model = new THREE.Mesh(lootGeo(type), lootMat(type)); // 지오메트리·머티리얼은 공유
+        model.position.y = 0.2;
+        model.rotation.y = Math.random() * Math.PI * 2;
+        obj.add(model);
+        const ring = new THREE.Mesh(lootRingGeo(), lootRingMat(type));
+        ring.position.y = 0.09; // 지형 메시는 격자 근사라 높이가 조금 달라서 살짝 띄움
+        obj.add(ring);
+        const label = new THREE.Sprite(lootLabelMat(type));
+        label.scale.set(0.8, 0.8, 1);
+        label.position.y = 1.35;
+        label.visible = false;
+        obj.add(label);
+        scene.add(obj);
         const id = lid === undefined ? nextLootId : lid;
         if (id >= nextLootId) nextLootId = id + 1;
-        const item = { lid: id, type, sprite: sp, pos: new THREE.Vector3(x, y + 0.65, z), active: true };
+        const item = { lid: id, type, obj, model, ring, label, pos: new THREE.Vector3(x, y + 0.65, z), active: true };
         lootItems.push(item);
         lootById.set(id, item);
         return item;
       }
 
+      // 아이템이 천천히 돌며 떠 있음. 이름표·바닥 고리는 가까울 때만 (60m 밖은 움직이지 않음)
+      let lootClock = 0;
+      function updateLootVisuals(dt) {
+        lootClock += dt;
+        const px = player ? player.pos.x : 1e9, pz = player ? player.pos.z : 1e9;
+        for (const l of lootItems) {
+          if (!l.active) continue;
+          const dx = l.pos.x - px, dz = l.pos.z - pz;
+          const d2 = dx * dx + dz * dz;
+          l.label.visible = d2 < 100;   // 이름표는 10m 안
+          l.ring.visible = d2 < 2025;   // 바닥 고리는 45m 안
+          if (d2 > 3600) continue;
+          l.model.rotation.y += dt * 1.2;
+          l.model.position.y = 0.2 + Math.sin(lootClock * 2.4 + l.lid * 1.7) * 0.06;
+        }
+      }
+
       function setLootActive(l, on) {
         l.active = on;
-        l.sprite.visible = on;
+        l.obj.visible = on;
       }
 
       // 사람 플레이어(나 / 다른 사람) 공통 상태. 방장은 다른 사람 상태도 이 형식으로 직접 관리함
@@ -3166,8 +3646,8 @@ MultiKit.VERSION = MK_VERSION;
         bots.length = 0;
         for (const rp of remotePlayers.values()) disposeRig(rp.rig);
         remotePlayers.clear();
-        // 스프라이트 지오메트리와 아이템 텍스처는 three.js 가 공유하므로 머티리얼만 해제
-        lootItems.forEach(l => { scene.remove(l.sprite); l.sprite.material.dispose(); });
+        // 아이템 모형의 지오메트리·머티리얼은 모두 공유 자원이라 장면에서 떼어 내기만 함
+        lootItems.forEach(l => scene.remove(l.obj));
         lootItems.length = 0;
         lootById.clear();
         nextLootId = 0;
@@ -3744,13 +4224,13 @@ MultiKit.VERSION = MK_VERSION;
 
       // 보급 상자 메시 (참가자는 스냅샷에서 받은 위치로 만듦)
       function createAirdropAt(ax, ay, az) {
-        const mesh = new THREE.Mesh(SHARED.airdropGeo, new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.6 }));
+        const mesh = new THREE.Mesh(airdropCrateGeo(), M().cloth);
         mesh.position.set(ax, ay, az);
         mesh.castShadow = true;
         scene.add(mesh);
 
-        const chute = new THREE.Mesh(SHARED.chuteGeo, SHARED.chuteMat);
-        chute.position.set(ax, ay + 2.2, az);
+        const chute = buildAirdropChute();
+        chute.position.set(ax, ay, az);
         scene.add(chute);
 
         const a = {
@@ -3778,7 +4258,7 @@ MultiKit.VERSION = MK_VERSION;
 
       function markAirdropLooted(a) {
         a.looted = true;
-        a.mesh.material.color.setHex(0x475569);
+        a.mesh.material = M().clothLooted; // 열린 상자는 어둡게
       }
 
       function updateAirdropsAndSmoke(dt) {
@@ -3799,7 +4279,7 @@ MultiKit.VERSION = MK_VERSION;
               if (a.chute) { scene.remove(a.chute); a.chute = null; }
             }
             a.mesh.position.copy(a.pos);
-            if (a.chute) a.chute.position.set(a.pos.x, a.pos.y + 2.2, a.pos.z);
+            if (a.chute) a.chute.position.copy(a.pos);
           } else if (!a.looted) {
             a.smokeTimer -= dt;
             if (a.smokeTimer <= 0) {
@@ -3902,7 +4382,7 @@ MultiKit.VERSION = MK_VERSION;
       }
 
       function createDeathBoxMesh(x, floorY, z) {
-        const mesh = new THREE.Mesh(SHARED.deathBoxGeo, new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.75 }));
+        const mesh = new THREE.Mesh(deathBoxGeo(), M().cloth);
         mesh.position.set(x, floorY + 0.38, z);
         mesh.castShadow = true;
         scene.add(mesh);
@@ -3914,7 +4394,7 @@ MultiKit.VERSION = MK_VERSION;
 
       function markDeathBoxLooted(db) {
         db.looted = true;
-        db.mesh.material.color.setHex(0x334155);
+        db.mesh.material = M().clothLooted;
         if (db.beacon) db.beacon.visible = false;
       }
 
@@ -4167,6 +4647,7 @@ MultiKit.VERSION = MK_VERSION;
         planeState.progress += planeState.speed * dt;
         planeState.pos.copy(planeState.start).addScaledVector(planeState.dir, planeState.progress);
         planeMesh.position.copy(planeState.pos);
+        for (const pr of planeMesh.userData.props || []) pr.rotation.z += dt * 38;
         if (planeState.progress >= planeState.totalDist) {
           if (player && player.dropState === 'IN_PLANE') ejectFromPlane();
           planeState.active = false;
@@ -5403,6 +5884,7 @@ MultiKit.VERSION = MK_VERSION;
           runSteps(frameDt);
           if (gameActive && player) {
             renderZoneVisuals();
+            updateLootVisuals(frameDt);
             updateMinimap();
             updateSoundRing(frameDt);
           }
