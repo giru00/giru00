@@ -1722,21 +1722,212 @@ MultiKit.VERSION = MK_VERSION;
       function M() {
         if (MODEL.ready) return MODEL;
         MODEL.ready = true;
-        MODEL.cloth = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82, metalness: 0.03 }));
-        MODEL.clothLooted = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.0, color: 0x5f6672 }));
-        MODEL.clothDouble = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, side: THREE.DoubleSide }));
-        MODEL.metal = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0.22 }));
-        MODEL.metalDouble = share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42, metalness: 0.22, side: THREE.DoubleSide }));
+        // 카툰: 모든 모델이 셀 셰이딩 툰 재질 (색은 정점 색)
+        MODEL.cloth = share(toonMat({ vertexColors: true }));
+        MODEL.clothLooted = share(toonMat({ vertexColors: true, color: 0x6b7280 }));
+        MODEL.clothDouble = share(toonMat({ vertexColors: true, side: THREE.DoubleSide }));
+        MODEL.metal = MODEL.cloth;
+        MODEL.metalDouble = MODEL.clothDouble;
+        MODEL.basicVC = share(new THREE.MeshBasicMaterial({ vertexColors: true }));
         MODEL.glow = share(new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
-        MODEL.band = share(new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.5 }));
-        MODEL.leather = share(new THREE.MeshStandardMaterial({ color: 0x5b2a0e, roughness: 0.9 }));
-        MODEL.cord = share(new THREE.LineBasicMaterial({ color: 0xe2e8f0 }));
-        MODEL.prop = share(new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.6, metalness: 0.4 }));
+        MODEL.band = share(toonMat({ color: 0xf59e0b }));
+        MODEL.leather = share(toonMat({ color: 0x6b3412 }));
+        MODEL.cord = share(new THREE.LineBasicMaterial({ color: 0xf8fafc }));
+        MODEL.prop = share(toonMat({ color: 0x1f2937 }));
         MODEL.geo = new Map();
         MODEL.lootRing = {};
         MODEL.lootLabel = {};
         return MODEL;
       }
+
+      // ==========================================
+      // 카툰 렌더링: 셀 셰이딩(MeshToonMaterial + 3단 명암) + 검은 외곽선(뒷면 확장 방식)
+      // ==========================================
+      let _toonGradient = null;
+      // 빛을 3단계로 끊어 칠하는 명암표 (어두움 · 중간 · 밝음)
+      function toonGradient() {
+        if (_toonGradient) return _toonGradient;
+        const data = new Uint8Array([
+          120, 120, 120, 255,
+          190, 190, 190, 255,
+          255, 255, 255, 255
+        ]);
+        const t = new THREE.DataTexture(data, 3, 1, THREE.RGBAFormat);
+        t.minFilter = THREE.NearestFilter;
+        t.magFilter = THREE.NearestFilter;
+        t.generateMipmaps = false;
+        t.needsUpdate = true;
+        _toonGradient = share(t);
+        return _toonGradient;
+      }
+      function toonMat(params) {
+        return new THREE.MeshToonMaterial(Object.assign({ gradientMap: toonGradient() }, params));
+      }
+
+      // 기존 MeshStandardMaterial 을 같은 색·텍스처의 툰 재질로 (같은 원본은 같은 툰 재질로)
+      const _toonOf = new WeakMap();
+      function toonOf(m) {
+        if (!m || !m.isMeshStandardMaterial) return m;
+        let t = _toonOf.get(m);
+        if (!t) {
+          t = toonMat({
+            color: m.color, map: m.map, vertexColors: m.vertexColors, transparent: m.transparent,
+            opacity: m.opacity, side: m.side, depthWrite: m.depthWrite, visible: m.visible
+          });
+          _toonOf.set(m, t);
+          if (sharedRes.has(m)) share(t);
+        }
+        return t;
+      }
+      function toonifyTree(root) {
+        root.traverse((o) => {
+          if (!o.isMesh || o.userData.isOutline) return;
+          o.material = Array.isArray(o.material) ? o.material.map(toonOf) : toonOf(o.material);
+        });
+      }
+
+      // ── 외곽선 ──
+      //   같은 지오메트리를 뒷면만 그리며 법선 방향으로 살짝 부풀림 → 앞의 물체 둘레에 검은 테두리
+      //   두께는 거리에 비례(기본 시야에서 약 2.5~3픽셀)하되 최소·최대를 둠. 안개도 똑같이 적용
+      const OUTLINE_KINDS = {
+        char: { k: 0.0055, min: 0.01, max: 0.05 },
+        prop: { k: 0.006, min: 0.012, max: 0.08 },
+        env: { k: 0.0065, min: 0.03, max: 0.25 }
+      };
+      const _outlineMats = {};
+      function outlineMat(kind) {
+        if (_outlineMats[kind]) return _outlineMats[kind];
+        const c = OUTLINE_KINDS[kind] || OUTLINE_KINDS.prop;
+        const mat = new THREE.ShaderMaterial({
+          uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
+            uK: { value: c.k }, uMin: { value: c.min }, uMax: { value: c.max },
+            uColor: { value: new THREE.Color(0x14161c) }
+          }]),
+          vertexShader: [
+            'attribute vec3 outlineNormal;',
+            'uniform float uK; uniform float uMin; uniform float uMax;',
+            '#include <fog_pars_vertex>',
+            'void main() {',
+            '  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);',
+            '  vec3 n = normalize(normalMatrix * outlineNormal);',
+            '  mvPosition.xyz += n * clamp(-mvPosition.z * uK, uMin, uMax);',
+            '  gl_Position = projectionMatrix * mvPosition;',
+            '  #include <fog_vertex>',
+            '}'
+          ].join('\n'),
+          fragmentShader: [
+            'uniform vec3 uColor;',
+            '#include <fog_pars_fragment>',
+            'void main() {',
+            '  gl_FragColor = vec4(uColor, 1.0);',
+            '  #include <fog_fragment>',
+            '}'
+          ].join('\n'),
+          side: THREE.BackSide,
+          fog: true
+        });
+        _outlineMats[kind] = share(mat);
+        return mat;
+      }
+
+      // 모서리에서 면마다 법선이 갈라지면 테두리가 끊기므로, 같은 위치의 법선을 평균해 따로 둠
+      function ensureOutlineNormals(geo) {
+        if (geo.attributes.outlineNormal || !geo.attributes.normal) return;
+        const pos = geo.attributes.position, nor = geo.attributes.normal;
+        const sums = new Map();
+        const keys = new Array(pos.count);
+        for (let i = 0; i < pos.count; i++) {
+          const k = `${Math.round(pos.getX(i) * 2000)},${Math.round(pos.getY(i) * 2000)},${Math.round(pos.getZ(i) * 2000)}`;
+          keys[i] = k;
+          let s = sums.get(k);
+          if (!s) { s = [0, 0, 0]; sums.set(k, s); }
+          s[0] += nor.getX(i); s[1] += nor.getY(i); s[2] += nor.getZ(i);
+        }
+        const out = new Float32Array(pos.count * 3);
+        for (let i = 0; i < pos.count; i++) {
+          const s = sums.get(keys[i]);
+          let len = Math.hypot(s[0], s[1], s[2]);
+          if (len < 1e-5) { out[i * 3] = nor.getX(i); out[i * 3 + 1] = nor.getY(i); out[i * 3 + 2] = nor.getZ(i); continue; }
+          out[i * 3] = s[0] / len; out[i * 3 + 1] = s[1] / len; out[i * 3 + 2] = s[2] / len;
+        }
+        geo.setAttribute('outlineNormal', new THREE.BufferAttribute(out, 3));
+      }
+
+      const _noRaycast = () => {};
+      // 메시에 외곽선 자식을 붙임 (지오메트리 공유, 부모와 같이 움직이고 같이 숨음)
+      function addOutline(mesh, kind = 'prop') {
+        if (!mesh || !mesh.isMesh || mesh.userData.outline) return null;
+        ensureOutlineNormals(mesh.geometry);
+        const hull = new THREE.Mesh(mesh.geometry, outlineMat(kind));
+        hull.userData.isOutline = true;
+        hull.castShadow = false;
+        hull.receiveShadow = false;
+        hull.raycast = _noRaycast;
+        mesh.add(hull);
+        mesh.userData.outline = hull;
+        return hull;
+      }
+      // 무리 전체에 외곽선 (얇은 고무줄·빛나는 틈·투명한 것·안 보이는 충돌 상자는 제외)
+      function outlineTree(root, kind) {
+        const list = [];
+        root.traverse((o) => {
+          if (!o.isMesh || o.userData.isOutline || o.userData.noOutline) return;
+          const m = o.material;
+          if (Array.isArray(m)) { list.push(o); return; }
+          if (!m || m.visible === false || m.transparent || m.isMeshBasicMaterial) return;
+          list.push(o);
+        });
+        list.forEach((o) => addOutline(o, kind));
+      }
+      // 지오메트리를 바꿔 끼울 때 외곽선도 같이
+      function setMeshGeometry(mesh, geo) {
+        mesh.geometry = geo;
+        if (mesh.userData.outline) {
+          ensureOutlineNormals(geo);
+          mesh.userData.outline.geometry = geo;
+        }
+      }
+
+      // ── 움직이지 않는 장식(나무·바위·가로등·차량·건물 장식·경사로·덤불)을 60m 구역별 메시 하나로 합침 ──
+      //   그리기 호출이 크게 줄어 외곽선을 붙여도 가벼움. 충돌·시야 판정에 쓰는 장애물은 합치지 않음
+      function bakeStaticDecor(roots) {
+        const CELL = 60;
+        const buckets = new Map();
+        const baked = [];
+        const wp = new THREE.Vector3();
+        for (const root of roots) {
+          root.updateMatrixWorld(true);
+          root.traverse((o) => {
+            if (!o.isMesh || o.userData.isOutline) return;
+            const m = o.material;
+            if (!m || Array.isArray(m) || m.map || m.transparent || m.visible === false || m.vertexColors) return;
+            const basic = !!m.isMeshBasicMaterial;
+            if (!basic && !m.isMeshStandardMaterial && !m.isMeshToonMaterial) return;
+            wp.setFromMatrixPosition(o.matrixWorld);
+            const key = `${basic ? 'B' : 'L'}:${Math.floor(wp.x / CELL)},${Math.floor(wp.z / CELL)}`;
+            let b = buckets.get(key);
+            if (!b) { b = { basic, parts: [], shadow: false }; buckets.set(key, b); }
+            const g = o.geometry.clone();
+            g.applyMatrix4(o.matrixWorld);
+            b.parts.push({ g, c: m.color.getHex() });
+            b.shadow = b.shadow || o.castShadow;
+            baked.push(o);
+          });
+        }
+        baked.forEach((o) => { if (o.parent) o.parent.remove(o); });
+        const R = M();
+        const meshes = [];
+        for (const b of buckets.values()) {
+          const mesh = new THREE.Mesh(mergeParts(b.parts), b.basic ? R.basicVC : R.cloth);
+          mesh.castShadow = b.shadow;
+          mesh.receiveShadow = true;
+          if (!b.basic) addOutline(mesh, 'env');
+          scene.add(mesh);
+          meshes.push(mesh);
+        }
+        return meshes;
+      }
+
 
       const PAL = {
         skin: 0xe2a77f, skinDark: 0xc98d66, hair: 0x2b2420, eyeWhite: 0xf1f5f9, eye: 0x1f2937, mouth: 0x8b3a3a,
@@ -1890,15 +2081,19 @@ MultiKit.VERSION = MK_VERSION;
           { g: RB(0.05, 0.12, 0.2, 0.02), c: PAL.hair, p: [-0.162, 0.35, 0.06] },
           { g: RB(0.05, 0.12, 0.2, 0.02), c: PAL.hair, p: [0.162, 0.35, 0.06] },
           { g: RB(0.3, 0.05, 0.06, 0.02), c: PAL.hair, p: [0, 0.385, -0.148], r: [0.25, 0, 0] },
-          // 얼굴: 눈 · 눈썹 · 코 · 입
-          { g: BOX(0.07, 0.045, 0.012), c: PAL.eyeWhite, p: [-0.075, 0.275, -0.166] },
-          { g: BOX(0.07, 0.045, 0.012), c: PAL.eyeWhite, p: [0.075, 0.275, -0.166] },
-          { g: BOX(0.032, 0.04, 0.014), c: PAL.eye, p: [-0.07, 0.272, -0.169] },
-          { g: BOX(0.032, 0.04, 0.014), c: PAL.eye, p: [0.07, 0.272, -0.169] },
-          { g: BOX(0.085, 0.02, 0.014), c: PAL.hair, p: [-0.075, 0.322, -0.166], r: [0, 0, 0.08] },
-          { g: BOX(0.085, 0.02, 0.014), c: PAL.hair, p: [0.075, 0.322, -0.166], r: [0, 0, -0.08] },
-          { g: RB(0.045, 0.075, 0.05, 0.015), c: PAL.skinDark, p: [0, 0.222, -0.17] },
-          { g: BOX(0.09, 0.018, 0.012), c: PAL.mouth, p: [0, 0.155, -0.166] }
+          // 얼굴 (카툰): 큰 눈 + 눈동자 하이라이트 · 굵은 눈썹 · 작은 코 · 웃는 입 · 볼 터치
+          { g: RB(0.08, 0.075, 0.02, 0.015), c: PAL.eyeWhite, p: [-0.075, 0.27, -0.163] },
+          { g: RB(0.08, 0.075, 0.02, 0.015), c: PAL.eyeWhite, p: [0.075, 0.27, -0.163] },
+          { g: RB(0.042, 0.055, 0.016, 0.01), c: PAL.eye, p: [-0.068, 0.265, -0.172] },
+          { g: RB(0.042, 0.055, 0.016, 0.01), c: PAL.eye, p: [0.068, 0.265, -0.172] },
+          { g: BOX(0.014, 0.014, 0.01), c: 0xffffff, p: [-0.058, 0.279, -0.181] },
+          { g: BOX(0.014, 0.014, 0.01), c: 0xffffff, p: [0.078, 0.279, -0.181] },
+          { g: RB(0.09, 0.026, 0.016, 0.008), c: PAL.hair, p: [-0.075, 0.332, -0.167], r: [0, 0, 0.1] },
+          { g: RB(0.09, 0.026, 0.016, 0.008), c: PAL.hair, p: [0.075, 0.332, -0.167], r: [0, 0, -0.1] },
+          { g: RB(0.04, 0.05, 0.035, 0.014), c: PAL.skinDark, p: [0, 0.218, -0.172] },
+          { g: new THREE.TorusGeometry(0.035, 0.009, 5, 12, Math.PI), c: PAL.mouth, p: [0, 0.178, -0.166], r: [0, 0, Math.PI] },
+          { g: RB(0.045, 0.022, 0.01, 0.008), c: 0xf08f86, p: [-0.115, 0.212, -0.166] },
+          { g: RB(0.045, 0.022, 0.01, 0.008), c: 0xf08f86, p: [0.115, 0.212, -0.166] }
         ]));
       }
 
@@ -2186,6 +2381,7 @@ MultiKit.VERSION = MK_VERSION;
         root.add(pouchMesh);
         const bandLineL = mesh(bandGeo(), R.band);
         const bandLineR = mesh(bandGeo(), R.band);
+        bandLineL.userData.noOutline = bandLineR.userData.noOutline = true;
         root.add(bandLineL);
         root.add(bandLineR);
 
@@ -2224,6 +2420,7 @@ MultiKit.VERSION = MK_VERSION;
         // 낙하산
         const parachuteGroup = new THREE.Group();
         const canopy = mesh(canopyGeo(isPlayer ? 0xf59e0b : 0x38bdf8), R.clothDouble);
+        canopy.userData.noOutline = true;
         canopy.position.y = 2.42;
         parachuteGroup.add(canopy);
         parachuteGroup.add(new THREE.LineSegments(
@@ -2231,6 +2428,7 @@ MultiKit.VERSION = MK_VERSION;
         parachuteGroup.visible = false;
         root.add(parachuteGroup);
 
+        outlineTree(root, 'char'); // 카툰 외곽선
         scene.add(root);
 
         return {
@@ -2307,7 +2505,7 @@ MultiKit.VERSION = MK_VERSION;
           // 컴파운드 새총: 금속 프레임 + 손목 지지대 모양으로 바꿔 끼움
           const comp = bandTier === 2;
           rig.sFrame.userData.compound = comp;
-          rig.sFrame.geometry = slFrameGeo(comp);
+          setMeshGeometry(rig.sFrame, slFrameGeo(comp));
           rig.sFrame.material = comp ? M().metal : M().cloth;
         }
         rig.parachuteGroup.visible = (dropState === 'PARACHUTE');
@@ -2654,6 +2852,7 @@ MultiKit.VERSION = MK_VERSION;
         const g = new THREE.Group();
         const body = new THREE.Mesh(planeGeo(), R.cloth);
         body.castShadow = true;
+        addOutline(body, 'env');
         g.add(body);
         const blades = cachedGeo('propeller', () => mergeParts([
           { g: RB(0.18, 3.2, 0.05, 0.02) },
@@ -2661,6 +2860,7 @@ MultiKit.VERSION = MK_VERSION;
         ]));
         g.userData.props = [-7.3, -3.7, 3.7, 7.3].map(x => {
           const pr = new THREE.Mesh(blades, R.prop);
+          addOutline(pr, 'prop');
           pr.position.set(x, 0.95, -3.1);
           g.add(pr);
           return pr;
@@ -2740,6 +2940,7 @@ MultiKit.VERSION = MK_VERSION;
       };
 
       let scene, camera, renderer, animId = null;
+      let sunLight = null;
       let clock = new THREE.Clock();
       let gameActive = false;
       let startTime = 0;
@@ -2869,11 +3070,7 @@ MultiKit.VERSION = MK_VERSION;
       }
       function projMat(type) {
         if (!SHARED.projMats[type]) {
-          SHARED.projMats[type] = share(new THREE.MeshStandardMaterial({
-            color: PROJ_COLORS[type] || 0xd6d3d1,
-            metalness: type === 'steel' ? 0.85 : 0.2,
-            roughness: type === 'steel' ? 0.15 : 0.8
-          }));
+          SHARED.projMats[type] = share(toonMat({ color: PROJ_COLORS[type] || 0xd6d3d1 }));
         }
         return SHARED.projMats[type];
       }
@@ -2928,8 +3125,9 @@ MultiKit.VERSION = MK_VERSION;
       // ==========================================
       function initThree() {
         scene = new THREE.Scene();
-        scene.background = new THREE.Color(0x64748b);
-        scene.fog = new THREE.FogExp2(0x64748b, 0.0075);
+        // 카툰 톤: 밝은 하늘색 배경, 옅은 하늘색 안개
+        scene.background = new THREE.Color(0x8fd3f7);
+        scene.fog = new THREE.FogExp2(0xbfe5f8, 0.0062);
 
         camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 320);
 
@@ -2937,16 +3135,23 @@ MultiKit.VERSION = MK_VERSION;
         renderer.setSize(window.innerWidth, window.innerHeight);
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap; // 그림자 가장자리 계단 현상 완화
 
-        const hemi = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.85);
+        const hemi = new THREE.HemisphereLight(0xffffff, 0x5f7f4a, 0.55);
         scene.add(hemi);
 
-        const dir = new THREE.DirectionalLight(0xfef3c7, 0.95);
+        // 해: 그림자 범위가 플레이어를 따라다님 (좁은 범위 + 2048 그림자 맵 → 카툰다운 또렷한 그림자)
+        const dir = new THREE.DirectionalLight(0xfff3d6, 0.92);
         dir.position.set(50, 80, 40);
         dir.castShadow = true;
-        dir.shadow.mapSize.width = 1024;
-        dir.shadow.mapSize.height = 1024;
-        const d = 75;
+        dir.shadow.mapSize.width = 2048;
+        dir.shadow.mapSize.height = 2048;
+        dir.shadow.camera.near = 1;
+        dir.shadow.camera.far = 220;
+        dir.shadow.bias = -0.0006;
+        scene.add(dir.target);
+        sunLight = dir;
+        const d = SHADOW_HALF;
         dir.shadow.camera.left = -d;
         dir.shadow.camera.right = d;
         dir.shadow.camera.top = d;
@@ -2956,7 +3161,7 @@ MultiKit.VERSION = MK_VERSION;
         // Ocean & Sandy Beach Perimeter + Procedural Grass Island
         const ocean = new THREE.Mesh(
           new THREE.PlaneGeometry(600, 600),
-          new THREE.MeshStandardMaterial({ color: 0x0369a1, roughness: 0.35, metalness: 0.15 })
+          toonMat({ color: 0x2ea8e6 })
         );
         ocean.rotation.x = -Math.PI / 2;
         ocean.position.y = -0.35;
@@ -2964,7 +3169,7 @@ MultiKit.VERSION = MK_VERSION;
 
         const beach = new THREE.Mesh(
           new THREE.PlaneGeometry(ARENA_SIZE + 28, ARENA_SIZE + 28),
-          new THREE.MeshStandardMaterial({ color: 0xd6d3d1, roughness: 0.95 })
+          toonMat({ color: 0xf3dfa8 })
         );
         beach.rotation.x = -Math.PI / 2;
         beach.position.y = -0.12;
@@ -2975,10 +3180,10 @@ MultiKit.VERSION = MK_VERSION;
         const gc = document.createElement('canvas');
         gc.width = 256; gc.height = 256;
         const gctx = gc.getContext('2d');
-        gctx.fillStyle = '#3f6212';
+        gctx.fillStyle = '#3f7d2c';
         gctx.fillRect(0, 0, 256, 256);
         for (let i = 0; i < 900; i++) {
-          gctx.fillStyle = i % 2 === 0 ? '#365314' : '#4d7c0f';
+          gctx.fillStyle = i % 2 === 0 ? '#367026' : '#4c9236';
           gctx.fillRect(Math.random() * 256, Math.random() * 256, 3, 3);
         }
         const grassTex = new THREE.CanvasTexture(gc);
@@ -3003,7 +3208,7 @@ MultiKit.VERSION = MK_VERSION;
         scene.add(ground);
 
         // Asphalt Road Network connecting North-South and West-East POIs
-        const roadMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.9 });
+        const roadMat = new THREE.MeshStandardMaterial({ color: 0x4b5466, roughness: 0.9 });
         const lineMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
         const roadNS = new THREE.Mesh(new THREE.PlaneGeometry(9, ARENA_SIZE - 8), roadMat);
         roadNS.rotation.x = -Math.PI / 2;
@@ -3031,7 +3236,7 @@ MultiKit.VERSION = MK_VERSION;
         }
 
         // Arena Boundary Walls
-        const wallMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 });
+        const wallMat = new THREE.MeshStandardMaterial({ color: 0x465569, roughness: 0.85 });
         const half = ARENA_SIZE / 2;
         const bounds = [
           [0, 3.5, -half, ARENA_SIZE, 7, 2],
@@ -3574,6 +3779,16 @@ MultiKit.VERSION = MK_VERSION;
           bushes.push({ x: bx, z: bz, radius: 2.4, mesh: bg });
         });
 
+        // 카툰: 움직이지 않는 장식을 구역별로 합치고(그리기 호출 감소), 모든 재질을 툰으로, 장애물에 외곽선
+        const decorRoots = envDecorMeshes.splice(0);
+        const chunks = bakeStaticDecor([...decorRoots, ...bushes.map(b => b.mesh)]);
+        envDecorMeshes.push(...decorRoots, ...chunks);
+        toonifyTree(scene);
+        for (const ob of obstacles) {
+          const m = ob.mesh.material;
+          if (Array.isArray(m) || (m && m.visible !== false)) addOutline(ob.mesh, ob.destructible ? 'prop' : 'env');
+        }
+
         // 정리 목록: 경계벽(0~3)을 뺀 장애물과 덤불
         for (let i = 4; i < obstacles.length; i++) arenaRoots.push(obstacles[i].mesh);
         bushes.forEach(b => arenaRoots.push(b.mesh));
@@ -3587,6 +3802,7 @@ MultiKit.VERSION = MK_VERSION;
         const obj = new THREE.Group();
         obj.position.set(x, y, z);
         const model = new THREE.Mesh(lootGeo(type), lootMat(type)); // 지오메트리·머티리얼은 공유
+        const hull = addOutline(model, 'prop');
         model.position.y = 0.2;
         model.rotation.y = Math.random() * Math.PI * 2;
         obj.add(model);
@@ -3601,13 +3817,13 @@ MultiKit.VERSION = MK_VERSION;
         scene.add(obj);
         const id = lid === undefined ? nextLootId : lid;
         if (id >= nextLootId) nextLootId = id + 1;
-        const item = { lid: id, type, obj, model, ring, label, pos: new THREE.Vector3(x, y + 0.65, z), active: true };
+        const item = { lid: id, type, obj, model, hull, ring, label, pos: new THREE.Vector3(x, y + 0.65, z), active: true };
         lootItems.push(item);
         lootById.set(id, item);
         return item;
       }
 
-      // 아이템이 천천히 돌며 떠 있음. 이름표·바닥 고리는 가까울 때만 (60m 밖은 움직이지 않음)
+      // 아이템이 천천히 돌며 떠 있음. 이름표·바닥 고리·외곽선은 가까울 때만 (60m 밖은 움직이지 않음)
       let lootClock = 0;
       function updateLootVisuals(dt) {
         lootClock += dt;
@@ -3616,8 +3832,9 @@ MultiKit.VERSION = MK_VERSION;
           if (!l.active) continue;
           const dx = l.pos.x - px, dz = l.pos.z - pz;
           const d2 = dx * dx + dz * dz;
-          l.label.visible = d2 < 100;   // 이름표는 10m 안
+          l.label.visible = d2 < 36;    // 이름표는 6m 안 (여러 개가 겹쳐 어지럽지 않게)
           l.ring.visible = d2 < 2025;   // 바닥 고리는 45m 안
+          l.hull.visible = d2 < 1600;   // 외곽선은 40m 안
           if (d2 > 3600) continue;
           l.model.rotation.y += dt * 1.2;
           l.model.position.y = 0.2 + Math.sin(lootClock * 2.4 + l.lid * 1.7) * 0.06;
@@ -3918,9 +4135,7 @@ MultiKit.VERSION = MK_VERSION;
         SoundFX.playSmokeHiss();
         const meshes = [];
         // 연막 하나당 머티리얼 하나 (퍼프 9개가 같은 투명도로 함께 옅어짐), 지오메트리는 공유
-        const material = new THREE.MeshStandardMaterial({
-          color: 0xe2e8f0, transparent: true, opacity: 0.58, roughness: 1.0, depthWrite: false
-        });
+        const material = toonMat({ color: 0xf8fafc, transparent: true, opacity: 0.6, depthWrite: false });
         for (let i = 0; i < 9; i++) {
           const m = new THREE.Mesh(SHARED.puffGeo, material);
           const ang = (i / 9) * Math.PI * 2;
@@ -3978,6 +4193,7 @@ MultiKit.VERSION = MK_VERSION;
         if (!AMMO_TYPES.includes(type)) type = 'pebble';
         const geo = (type === 'smoke' || type === 'bomb') ? SHARED.projGeo.big : (type === 'steel' ? SHARED.projGeo.steel : SHARED.projGeo.small);
         const mesh = new THREE.Mesh(geo, projMat(type));
+        addOutline(mesh, 'prop');
         mesh.position.copy(origin);
         scene.add(mesh);
 
@@ -4225,6 +4441,7 @@ MultiKit.VERSION = MK_VERSION;
       // 보급 상자 메시 (참가자는 스냅샷에서 받은 위치로 만듦)
       function createAirdropAt(ax, ay, az) {
         const mesh = new THREE.Mesh(airdropCrateGeo(), M().cloth);
+        addOutline(mesh, 'prop');
         mesh.position.set(ax, ay, az);
         mesh.castShadow = true;
         scene.add(mesh);
@@ -4383,6 +4600,7 @@ MultiKit.VERSION = MK_VERSION;
 
       function createDeathBoxMesh(x, floorY, z) {
         const mesh = new THREE.Mesh(deathBoxGeo(), M().cloth);
+        addOutline(mesh, 'prop');
         mesh.position.set(x, floorY + 0.38, z);
         mesh.castShadow = true;
         scene.add(mesh);
@@ -5844,6 +6062,18 @@ MultiKit.VERSION = MK_VERSION;
         camera.lookAt(t.pos.x, t.pos.y + 1.2, t.pos.z);
       }
 
+      // 그림자 범위를 보는 곳 근처로 옮김 (그림자 맵 한 칸 단위로 맞춰 움직일 때 떨림 없게)
+      const SHADOW_HALF = 48;
+      function updateSunShadow() {
+        if (!sunLight) return;
+        const c = player ? player.pos : new THREE.Vector3();
+        const texel = (SHADOW_HALF * 2) / sunLight.shadow.mapSize.width;
+        const x = Math.round(c.x / texel) * texel, z = Math.round(c.z / texel) * texel;
+        sunLight.position.set(x + 50, 80, z + 40);
+        sunLight.target.position.set(x, 0, z);
+        sunLight.target.updateMatrixWorld();
+      }
+
       // 게임 한 단계 (dt ≤ 0.05초)
       function stepGame(dt) {
         const authority = isAuthority();
@@ -5884,6 +6114,7 @@ MultiKit.VERSION = MK_VERSION;
           runSteps(frameDt);
           if (gameActive && player) {
             renderZoneVisuals();
+            updateSunShadow();
             updateLootVisuals(frameDt);
             updateMinimap();
             updateSoundRing(frameDt);
