@@ -29,6 +29,28 @@
       100% { opacity: 0; transform: translate(-50%, -50%) scale(0.85); }
     }
     .hitmarker-active { animation: hitFlash 0.24s ease-out forwards; }
+
+    /* ── 휴대폰(터치) 화면 ── */
+    @media (pointer: coarse) {
+      .desktop-help { display: none !important; }
+      .touch-help { display: block !important; }
+    }
+    /* 가로로 눕힌 휴대폰처럼 세로가 짧은 화면: 시작 화면을 줄여 시작 버튼이 바로 보이게 */
+    @media (max-height: 520px) {
+      .compact-hide { display: none !important; }
+      #start-card { padding: 14px 18px; border-radius: 18px; }
+      #start-card h1 { font-size: 1.3rem; line-height: 1.6rem; margin-bottom: 8px; }
+      #start-card .touch-help, #start-card .desktop-help { margin-bottom: 10px; padding: 8px 10px; }
+      #start-card #start-btn { padding-top: 10px; padding-bottom: 10px; margin-bottom: 10px; }
+      #start-card .mb-3 { margin-bottom: 8px; }
+      #lobby-modal > div, #end-modal > div { padding: 14px 18px; }
+    }
+    /* 터치 조작 중: 아래 체력·무기 막대를 조이스틱과 오른쪽 버튼 사이 빈 곳에 맞춤 */
+    body.touch-ui #hud-bottom { left: calc(50% - 31px); width: min(calc(100vw - 410px), 440px); }
+    @media (max-height: 420px) {
+      #minimap-canvas { width: 96px; height: 96px; }
+      body.touch-ui #hud-bottom { bottom: 6px; }
+    }
   </style>
 </head>
 <body class="text-slate-100">
@@ -246,18 +268,26 @@
 
     <!-- Start / Lobby Modal -->
     <div id="start-modal" class="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/85 backdrop-blur-sm p-4 overflow-y-auto">
-      <div class="hud-glass max-w-lg w-full rounded-3xl p-6 sm:p-7 shadow-2xl border border-white/15 my-auto">
-        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-300 text-xs font-bold mb-2.5">
+      <div id="start-card" class="hud-glass max-w-lg w-full rounded-3xl p-6 sm:p-7 shadow-2xl border border-white/15 my-auto">
+        <div class="compact-hide inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-300 text-xs font-bold mb-2.5">
           3인칭 2.5D 전술 에디션 · 3D 새총 리그 &amp; 파괴 물리
         </div>
         <h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight text-white mb-1.5">
           새총 서바이벌 2.5D
         </h1>
-        <p class="text-xs sm:text-sm text-slate-300 leading-relaxed mb-4">
+        <p class="compact-hide text-xs sm:text-sm text-slate-300 leading-relaxed mb-4">
           3D 고무줄 장력 사격, 4종 전술 탄약(자갈·쇠구슬·연막탄·폭죽탄), 파괴 가능한 나무 엄폐물, 2층 스나이핑 타워, 낙하산 에어드롭 보급과 전술 구르기를 활용해 생존하세요.
         </p>
 
-        <div class="grid grid-cols-2 gap-2 text-[11px] bg-slate-900/75 rounded-2xl p-3 mb-4 border border-white/10">
+        <!-- 터치 화면용 조작 안내 (키보드 안내 대신) -->
+        <div class="touch-help text-[11px] bg-slate-900/75 rounded-2xl p-3 mb-4 border border-white/10" style="display:none">
+          <span class="text-amber-300 font-bold">왼쪽 조이스틱</span> 이동 ·
+          <span class="text-amber-300 font-bold">오른쪽 화면 드래그</span> 시점 ·
+          <span class="text-amber-300 font-bold">[당겨서 발사]</span> 누른 채 조준 후 떼면 발사 ·
+          <span class="text-amber-300 font-bold">줍기/강하 · 구르기 · 점프</span> 버튼
+        </div>
+
+        <div class="desktop-help grid grid-cols-2 gap-2 text-[11px] bg-slate-900/75 rounded-2xl p-3 mb-4 border border-white/10">
           <div><span class="text-amber-300 font-bold">WASD / Space</span> : 이동 / 점프</div>
           <div><span class="text-amber-300 font-bold">Shift / C</span> : 전술 구르기 (회피)</div>
           <div><span class="text-amber-300 font-bold">마우스 / ←→↑↓</span> : 360° 시점 회전</div>
@@ -6653,7 +6683,11 @@ MultiKit.VERSION = MK_VERSION;
         });
       }
 
+      // 휴대폰·태블릿처럼 주 입력이 터치인 기기는 마우스 고정을 쓰지 않음
+      //   (마우스 연결·삼성 DeX 등에서 고정되면 캔버스가 입력을 가로채 터치 버튼이 안 눌릴 수 있음)
+      const touchPrimary = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
       function requestLock() {
+        if (touchPrimary) return;
         // 사용자 동작 없이(네트워크 이벤트로) 부르면 거절될 수 있음 — 그때는 캔버스를 클릭하면 다시 요청함
         try {
           const p = canvas.requestPointerLock && canvas.requestPointerLock();
@@ -6692,6 +6726,7 @@ MultiKit.VERSION = MK_VERSION;
           document.getElementById(id).classList.remove('hidden');
         });
         document.getElementById('touch-controls').classList.toggle('hidden', !isTouchDevice);
+        document.body.classList.toggle('touch-ui', isTouchDevice);
 
         matchEnded = false;
         localEliminated = false;
@@ -6977,7 +7012,10 @@ MultiKit.VERSION = MK_VERSION;
 
       // Automatically reveal touch controls if a touch event occurs on hybrid devices
       window.addEventListener('touchstart', () => {
-        if (gameActive) document.getElementById('touch-controls').classList.remove('hidden');
+        if (gameActive) {
+          document.getElementById('touch-controls').classList.remove('hidden');
+          document.body.classList.add('touch-ui');
+        }
       }, { passive: true });
 
       // Virtual Analog Joystick Handler

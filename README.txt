@@ -25,7 +25,20 @@
    WASD / Space 이동·점프 · 마우스 시점 · 좌클릭 차징 발사 · 우클릭 정조준
    Shift / C 구르기 · 1~4 탄 선택 · V 근접 · F 줍기·강하 · H 구급상자 · Q/E 피킹 · M 지도
 
-5. 개발 메모:
+5. 안드로이드 앱 (APK):
+   - 빌드:  ./android/build.sh   →  android/build/slingshot-survival.apk
+     필요 도구 (Ubuntu/Debian):  sudo apt install android-sdk-platform-23 aapt dalvik-exchange zipalign apksigner
+     (JDK 11 이상 필요. Gradle·Android Studio 없이 빌드됩니다)
+   - 설치: 폰 설정에서 '출처를 알 수 없는 앱 설치'를 허용하고 APK 를 열거나,  adb install -r android/build/slingshot-survival.apk
+   - 안드로이드 7.0(API 24) 이상, 가로 화면 전체화면. 게임 파일(three.js 포함)이 앱 안에 있어 혼자 하기는 인터넷 없이 됩니다.
+     멀티플레이는 중계 서버 주소를 입력해 접속합니다 (ws:// 주소 허용).
+   - 서명 키: 처음 빌드할 때 android/debug.keystore 를 만들어 씁니다 (저장소에는 올리지 않음).
+     폰에 설치된 앱을 업데이트하려면 같은 키로 서명해야 하니 이 파일을 잘 보관하세요.
+     배포용 키:  KEYSTORE=내키.jks KS_PASS=... KEY_ALIAS=... KEY_PASS=... ./android/build.sh
+   - 버전 올리기:  VERSION_CODE=2 VERSION_NAME=1.0.1 ./android/build.sh
+   - 구글 플레이에 올리려면 AAB 형식과 최신 targetSdk 가 필요해 Android Studio(Gradle) 프로젝트로 옮겨야 합니다.
+
+6. 개발 메모:
    - 멀티 동기화 규칙 버전 2: 이전 index.html 과는 같은 방에서 플레이할 수 없습니다.
    - 게임 판정(피해·아이템·자기장·봇)은 방장 기기에서만 돌고, 참가자는 입력을 보내고 결과를 받습니다.
    - HTML 의 Tailwind 클래스를 바꿨다면 CSS 를 다시 만드세요:  node tools/build-css.mjs
