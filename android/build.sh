@@ -11,7 +11,7 @@
 #     기본: android/debug.keystore (없으면 새로 만듦 — 같은 키로 서명해야 폰에서 덮어쓰기 업데이트가 됨)
 #     배포용 키:  KEYSTORE=내키.jks KS_PASS=... KEY_ALIAS=... KEY_PASS=... ./android/build.sh
 #
-#   버전:  VERSION_CODE=3 VERSION_NAME=1.1.1 ./android/build.sh
+#   버전:  VERSION_CODE=4 VERSION_NAME=1.2.1 ./android/build.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -23,8 +23,8 @@ KEYSTORE="${KEYSTORE:-$HERE/debug.keystore}"
 KS_PASS="${KS_PASS:-android}"
 KEY_ALIAS="${KEY_ALIAS:-androiddebugkey}"
 KEY_PASS="${KEY_PASS:-android}"
-VERSION_CODE="${VERSION_CODE:-2}"
-VERSION_NAME="${VERSION_NAME:-1.1.0}"
+VERSION_CODE="${VERSION_CODE:-3}"
+VERSION_NAME="${VERSION_NAME:-1.2.0}"
 APK_NAME="slingshot-survival.apk"
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "필요한 도구가 없습니다: $1" >&2; exit 1; }; }

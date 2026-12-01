@@ -1937,7 +1937,9 @@ MultiKit.VERSION = MK_VERSION;
           root.traverse((o) => {
             if (!o.isMesh || o.userData.isOutline) return;
             const m = o.material;
-            if (!m || Array.isArray(m) || m.map || m.transparent || m.visible === false || m.vertexColors) return;
+            if (!m || Array.isArray(m) || m.map || m.transparent || m.visible === false) return;
+            const vc = !!m.vertexColors;
+            if (vc && m !== M().cloth) return; // 정점 색 모형은 공용 툰 재질인 것만 (구조물)
             const basic = !!m.isMeshBasicMaterial;
             if (!basic && !m.isMeshStandardMaterial && !m.isMeshToonMaterial) return;
             wp.setFromMatrixPosition(o.matrixWorld);
@@ -1946,7 +1948,7 @@ MultiKit.VERSION = MK_VERSION;
             if (!b) { b = { basic, parts: [], shadow: false }; buckets.set(key, b); }
             const g = o.geometry.clone();
             g.applyMatrix4(o.matrixWorld);
-            b.parts.push({ g, c: m.color.getHex() });
+            b.parts.push(vc ? { g } : { g, c: m.color.getHex() });
             b.shadow = b.shadow || o.castShadow;
             baked.push(o);
           });
@@ -3075,36 +3077,135 @@ MultiKit.VERSION = MK_VERSION;
       // ==========================================
       // 3. Game State & Constants
       // ==========================================
-      const ARENA_SIZE = 220;
+      // ── 맵: 한 변 440m (예전 220m 의 넓이 4배) ──
+      const ARENA_SIZE = 440;
       const GRAVITY = 24;
       const BOT_COUNT = 10;
+      const PLANE_ALT = 110; // 수송기 고도 (넓어진 맵에서 더 멀리 활강할 수 있게)
 
+      // 거점: main = 큰 거점(2층 건물 + 아이템 16개), 나머지는 작은 거점(아이템 10개)
       const POIS = [
-        { id: 'school', name: '중앙 학교 (School)', cx: 0, cz: 0, radius: 22, color: '#f59e0b' },
-        { id: 'military', name: '북부 군사기지 (Military)', cx: 0, cz: -66, radius: 24, color: '#ef4444' },
-        { id: 'warehouse', name: '서부 물류창고 (Warehouse)', cx: -66, cz: 10, radius: 22, color: '#38bdf8' },
-        { id: 'factory', name: '동부 폐공장 (Factory)', cx: 66, cz: -10, radius: 22, color: '#a855f7' },
-        { id: 'docks', name: '남부 컨테이너부두 (Docks)', cx: 10, cz: 68, radius: 24, color: '#10b981' }
+        { id: 'school', name: '중앙 학교 (School)', short: '학교', cx: 0, cz: 0, radius: 24, color: '#f59e0b', main: true },
+        { id: 'military', name: '북부 군사기지 (Military)', short: '군사기지', cx: 0, cz: -142, radius: 30, color: '#ef4444', main: true },
+        { id: 'warehouse', name: '서부 물류창고 (Warehouse)', short: '물류창고', cx: -142, cz: 12, radius: 28, color: '#38bdf8', main: true },
+        { id: 'factory', name: '동부 폐공장 (Factory)', short: '폐공장', cx: 142, cz: -12, radius: 28, color: '#a855f7', main: true },
+        { id: 'docks', name: '남부 컨테이너부두 (Docks)', short: '부두', cx: 12, cz: 146, radius: 30, color: '#10b981', main: true },
+        { id: 'farm', name: '북서 농장 (Farm)', short: '농장', cx: -146, cz: -146, radius: 30, color: '#facc15', main: true },
+        { id: 'airfield', name: '북동 비행장 (Airfield)', short: '비행장', cx: 146, cz: -146, radius: 32, color: '#60a5fa', main: true },
+        { id: 'village', name: '남서 마을 (Village)', short: '마을', cx: -146, cz: 146, radius: 32, color: '#fb923c', main: true },
+        { id: 'resort', name: '남동 리조트 (Resort)', short: '리조트', cx: 146, cz: 146, radius: 30, color: '#f472b6', main: true },
+        { id: 'quarry', name: '채석장 (Quarry)', short: '채석장', cx: -74, cz: -72, radius: 20, color: '#a8a29e' },
+        { id: 'radio', name: '송신탑 (Radio)', short: '송신탑', cx: 74, cz: -74, radius: 18, color: '#22d3ee' },
+        { id: 'gas', name: '주유소 (Gas Station)', short: '주유소', cx: 74, cz: 72, radius: 18, color: '#fde047' },
+        { id: 'ruins', name: '폐허 (Ruins)', short: '폐허', cx: -72, cz: 74, radius: 20, color: '#d6d3d1' }
       ];
 
+      // 도로 (선분 + 폭): 가운데 십자 도로 + 순환 도로 + 모서리 거점으로 가는 갈림길
+      const ROADS = [
+        [0, -206, 0, 206, 9], [-206, 0, 206, 0, 9],
+        [-108, -108, 108, -108, 7], [108, -108, 108, 108, 7], [108, 108, -108, 108, 7], [-108, 108, -108, -108, 7],
+        [108, -108, 138, -138, 7], [-108, -108, -138, -138, 7], [108, 108, 138, 138, 7], [-108, 108, -138, 138, 7]
+      ];
+      // 저격 언덕 [x, z, 높이, 반지름]
+      const HILLS = [
+        [-42, -40, 4.2, 22], [42, -40, 3.8, 22], [-42, 42, 3.8, 22], [42, 42, 4.4, 22],
+        [-182, -72, 4.8, 26], [182, 72, 4.8, 26], [-76, -184, 4.4, 24], [76, 184, 4.4, 24],
+        [180, -80, 4.2, 22], [-180, 82, 4.2, 22]
+      ];
+
+      // 도로 선분까지 거리
+      function distToSegment(x, z, s) {
+        const [x1, z1, x2, z2] = s;
+        const dx = x2 - x1, dz = z2 - z1;
+        const t = Math.max(0, Math.min(1, ((x - x1) * dx + (z - z1) * dz) / (dx * dx + dz * dz)));
+        return Math.hypot(x - (x1 + dx * t), z - (z1 + dz * t));
+      }
+      function distToRoad(x, z) {
+        let best = Infinity;
+        for (const r of ROADS) best = Math.min(best, distToSegment(x, z, r) - r[4] / 2);
+        return best;
+      }
+
+      // ── 구조물 배치 계획 (고정 시드 → 모든 사람의 맵이 똑같음) ──
+      //   { type, x, z, side(0~3: 90° 단위 방향), v(모양 변형), flat(땅을 평평하게 할 반지름) }
+      const MAP_SEED = 20261201;
+      const MAP_PLAN = (() => {
+        const r = mulberry32(MAP_SEED);
+        const list = [];
+        const FLAT = { house: 7, shed: 5, tower: 9, ruin: 6, outpost: 6, containers: 8, rocks: 6, crates: 4, silo: 4, hay: 3, barn: 0, pumps: 9, mast: 5, runway: 0, umbrella: 0, wreck: 8 };
+        const add = (type, x, z, side = 0, v = 0) => list.push({ type, x, z, side, v, flat: FLAT[type] || 0 });
+        const at = (id) => POIS.find(p => p.id === id);
+        const near = (id, dx, dz, type, side = 0, v = 0) => { const p = at(id); add(type, p.cx + dx, p.cz + dz, side, v); };
+
+        // 거점마다 어울리는 구조물 (가운데 2층 건물과 경사로는 피해서)
+        near('school', -20, -14, 'crates'); near('school', 20, 14, 'crates');
+        near('military', -20, -12, 'outpost', 1); near('military', 20, -12, 'outpost', 3); near('military', -22, 14, 'tower', 0);
+        near('military', 22, 16, 'containers', 0, 1); near('military', -12, -26, 'outpost', 2); near('military', 14, -24, 'crates');
+        near('warehouse', -4, -22, 'containers', 0, 1); near('warehouse', 18, -24, 'containers', 1, 0); near('warehouse', -20, 16, 'containers', 0, 0);
+        near('warehouse', -24, -22, 'shed', 1); near('warehouse', 4, 22, 'crates'); near('warehouse', 20, 18, 'shed', 2);
+        near('factory', 18, -24, 'silo'); near('factory', 26, -14, 'silo'); near('factory', -20, -22, 'ruin', 0, 1);
+        near('factory', 4, -26, 'ruin', 0, 0); near('factory', -24, 0, 'containers', 1, 0); near('factory', 2, -16, 'crates');
+        near('docks', -22, -6, 'containers', 1, 1); near('docks', 22, -8, 'containers', 1, 1); near('docks', -24, 18, 'containers', 0, 0);
+        near('docks', 20, 20, 'containers', 0, 1); near('docks', 0, 24, 'containers', 0, 0); near('docks', -4, -22, 'crates');
+        near('farm', 20, -14, 'silo'); near('farm', 26, -6, 'silo'); near('farm', -20, 12, 'hay'); near('farm', -12, 20, 'hay');
+        near('farm', -24, -4, 'hay'); near('farm', -4, -24, 'shed', 0); near('farm', -18, -20, 'shed', 0); near('farm', 4, 24, 'crates');
+        near('airfield', 0, 24, 'runway'); near('airfield', 24, -12, 'tower', 3); near('airfield', -24, -12, 'containers', 1, 0);
+        near('airfield', 26, 4, 'wreck'); near('airfield', -26, 4, 'shed', 1); near('airfield', 8, -22, 'crates');
+        near('village', -18, -18, 'house', 0, 0); near('village', 0, -24, 'house', 0, 1); near('village', 24, -10, 'house', 3, 2);
+        near('village', -24, 4, 'house', 1, 3); near('village', 24, 6, 'house', 3, 0); near('village', -16, 20, 'house', 2, 1);
+        near('village', 16, 22, 'house', 2, 2); near('village', 2, 26, 'crates');
+        near('resort', -24, 2, 'house', 1, 1); near('resort', 20, -16, 'house', 0, 3); near('resort', -20, 18, 'umbrella');
+        near('resort', 0, 24, 'umbrella'); near('resort', 20, 18, 'shed', 2); near('resort', 24, 2, 'umbrella');
+        near('quarry', -8, -8, 'rocks', 0, 0); near('quarry', 10, -6, 'rocks', 0, 1); near('quarry', -6, 10, 'rocks', 0, 2);
+        near('quarry', 12, 12, 'containers', 0, 0); near('quarry', 0, 0, 'crates');
+        near('radio', 0, 0, 'mast'); near('radio', -12, 8, 'tower', 1); near('radio', 12, 8, 'outpost', 0); near('radio', 2, -12, 'shed', 0);
+        near('gas', 0, 0, 'pumps'); near('gas', 0, -12, 'house', 0, 4); near('gas', 12, 8, 'crates');
+        near('ruins', -8, -6, 'ruin', 0, 0); near('ruins', 8, -8, 'ruin', 1, 1); near('ruins', -6, 10, 'ruin', 2, 1);
+        near('ruins', 10, 8, 'ruin', 3, 0); near('ruins', 0, 0, 'crates');
+
+        // 들판 곳곳에 흩어진 구조물: 도로·거점·언덕·다른 구조물과 떨어진 곳에만
+        const kinds = [['house', 22], ['shed', 14], ['tower', 10], ['ruin', 14], ['outpost', 12], ['containers', 10], ['rocks', 12], ['crates', 6]];
+        const total = kinds.reduce((s, k) => s + k[1], 0);
+        const pick = () => { let x = r() * total; for (const [k, w] of kinds) { x -= w; if (x <= 0) return k; } return 'rocks'; };
+        const fixed = list.slice();
+        let tries = 0, placed = 0;
+        while (placed < 64 && tries < 4000) {
+          tries++;
+          const x = (r() - 0.5) * 396, z = (r() - 0.5) * 396;
+          if (distToRoad(x, z) < 10) continue;
+          if (POIS.some(p => Math.hypot(x - p.cx, z - p.cz) < p.radius + 14)) continue;
+          if (HILLS.some(([hx, hz, , hr]) => Math.hypot(x - hx, z - hz) < hr + 4)) continue;
+          if (list.some(s => Math.hypot(x - s.x, z - s.z) < 18)) continue;
+          add(pick(), x, z, Math.floor(r() * 4), Math.floor(r() * 4));
+          placed++;
+        }
+        list.fixedCount = fixed.length;
+        // 활주로는 길쭉해서 원 대신 띠 모양으로 땅을 평평하게
+        for (const st of list) if (st.type === 'runway') st.strip = [st.x - 33, st.z, st.x + 33, st.z, 14];
+        return list;
+      })();
+
+      // 자기장: 맵이 넓어져서 단계를 하나 늘리고 기다리는 시간도 늘림 (전체 약 4분 30초)
+      const ZONE_START_RADIUS = 232;
       const ZONE_PHASES = [
-        { wait: 22, shrink: 20, targetRadius: 76, dmg: 2 },
-        { wait: 16, shrink: 18, targetRadius: 48, dmg: 4 },
-        { wait: 14, shrink: 16, targetRadius: 28, dmg: 7 },
-        { wait: 12, shrink: 14, targetRadius: 14, dmg: 11 },
-        { wait: 10, shrink: 12, targetRadius: 4, dmg: 16 }
+        { wait: 40, shrink: 34, targetRadius: 150, dmg: 2 },
+        { wait: 28, shrink: 26, targetRadius: 98, dmg: 3 },
+        { wait: 22, shrink: 20, targetRadius: 60, dmg: 5 },
+        { wait: 18, shrink: 16, targetRadius: 32, dmg: 8 },
+        { wait: 14, shrink: 13, targetRadius: 15, dmg: 12 },
+        { wait: 10, shrink: 10, targetRadius: 4, dmg: 16 }
       ];
 
       let planeMesh = null;
       let planeState = {
         active: false,
-        start: new THREE.Vector3(-102, 84, -75),
-        end: new THREE.Vector3(102, 84, 75),
-        pos: new THREE.Vector3(-102, 84, -75),
+        start: new THREE.Vector3(-205, PLANE_ALT, -150),
+        end: new THREE.Vector3(205, PLANE_ALT, 150),
+        pos: new THREE.Vector3(-205, PLANE_ALT, -150),
         dir: new THREE.Vector3(1, 0, 0),
-        speed: 24,
+        speed: 34,
         progress: 0,
-        totalDist: 250
+        totalDist: 500
       };
 
       let scene, camera, renderer, animId = null;
@@ -3154,9 +3255,9 @@ MultiKit.VERSION = MK_VERSION;
         phase: 0,
         timer: ZONE_PHASES[0].wait,
         shrinking: false,
-        currentRadius: 68,
+        currentRadius: ZONE_START_RADIUS,
         currentCenter: new THREE.Vector2(0, 0),
-        startRadius: 68,
+        startRadius: ZONE_START_RADIUS,
         startCenter: new THREE.Vector2(0, 0),
         targetRadius: ZONE_PHASES[0].targetRadius,
         targetCenter: new THREE.Vector2(0, 0),
@@ -3164,9 +3265,9 @@ MultiKit.VERSION = MK_VERSION;
       };
 
       let player = null;
-      // version 3: 장비 개편(새총 칸·규격탄·방어구 레벨) 동기화 형식 (예전 클라이언트와는 같이 못 함)
+      // version 4: 넓은 맵(440m) + 장비 개편 동기화 형식 (예전 클라이언트와는 같이 못 함)
       const kit = new window.MultiKit({
-        app: 'SLINGSHOT25D', version: 3, maxPlayers: 12,
+        app: 'SLINGSHOT25D', version: 4, maxPlayers: 12,
         texts: { ingame: '이미 매치가 진행 중이에요. 끝난 뒤 다시 참가해 주세요' }
       });
       let mkRoom = null;
@@ -3419,6 +3520,43 @@ MultiKit.VERSION = MK_VERSION;
       function invalidateObstacleCaches() {
         netTallMeshes = null;
         obstacleMeshes = null;
+        obGrid = null;
+      }
+      // 장애물 격자 (16m 칸): 충돌·탄 판정 때 근처 장애물만 봄 (맵이 넓어져 장애물이 수백 개)
+      const OB_CELL = 16;
+      let obGrid = null;
+      const obKey = (i, j) => (i + 512) * 1024 + (j + 512);
+      function obstacleGrid() {
+        if (obGrid) return obGrid;
+        obGrid = new Map();
+        for (const ob of obstacles) {
+          const b = ob.box;
+          for (let i = Math.floor(b.min.x / OB_CELL); i <= Math.floor(b.max.x / OB_CELL); i++) {
+            for (let j = Math.floor(b.min.z / OB_CELL); j <= Math.floor(b.max.z / OB_CELL); j++) {
+              const k = obKey(i, j);
+              let list = obGrid.get(k);
+              if (!list) { list = []; obGrid.set(k, list); }
+              list.push(ob);
+            }
+          }
+        }
+        return obGrid;
+      }
+      const _noObstacles = [];
+      function obstaclesAt(x, z) {
+        return obstacleGrid().get(obKey(Math.floor(x / OB_CELL), Math.floor(z / OB_CELL))) || _noObstacles;
+      }
+      // (x, z) 둘레 r 안에 걸친 칸의 장애물마다 fn (여러 칸에 걸친 장애물은 두 번 불릴 수 있음)
+      function forObstaclesNear(x, z, r, fn) {
+        const grid = obstacleGrid();
+        const i0 = Math.floor((x - r) / OB_CELL), i1 = Math.floor((x + r) / OB_CELL);
+        const j0 = Math.floor((z - r) / OB_CELL), j1 = Math.floor((z + r) / OB_CELL);
+        for (let i = i0; i <= i1; i++) {
+          for (let j = j0; j <= j1; j++) {
+            const list = grid.get(obKey(i, j));
+            if (list) for (const ob of list) fn(ob);
+          }
+        }
       }
       function getObstacleMeshes() {
         if (!obstacleMeshes) obstacleMeshes = obstacles.map((o) => o.mesh);
@@ -3444,9 +3582,9 @@ MultiKit.VERSION = MK_VERSION;
         scene = new THREE.Scene();
         // 카툰 톤: 밝은 하늘색 배경, 옅은 하늘색 안개
         scene.background = new THREE.Color(0x8fd3f7);
-        scene.fog = new THREE.FogExp2(0xbfe5f8, 0.0062);
+        scene.fog = new THREE.FogExp2(0xbfe5f8, 0.0066);
 
-        camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 320);
+        camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 260);
 
         renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
         renderer.setSize(window.innerWidth, window.innerHeight);
@@ -3477,7 +3615,7 @@ MultiKit.VERSION = MK_VERSION;
 
         // Ocean & Sandy Beach Perimeter + Procedural Grass Island
         const ocean = new THREE.Mesh(
-          new THREE.PlaneGeometry(600, 600),
+          new THREE.PlaneGeometry(ARENA_SIZE * 3, ARENA_SIZE * 3),
           toonMat({ color: 0x2ea8e6 })
         );
         ocean.rotation.x = -Math.PI / 2;
@@ -3506,9 +3644,9 @@ MultiKit.VERSION = MK_VERSION;
         const grassTex = new THREE.CanvasTexture(gc);
         grassTex.wrapS = THREE.RepeatWrapping;
         grassTex.wrapT = THREE.RepeatWrapping;
-        grassTex.repeat.set(28, 28);
+        grassTex.repeat.set(56, 56);
 
-        const groundGeo = new THREE.PlaneGeometry(ARENA_SIZE + 4, ARENA_SIZE + 4, 96, 96);
+        const groundGeo = new THREE.PlaneGeometry(ARENA_SIZE + 4, ARENA_SIZE + 4, 128, 128);
         groundGeo.rotateX(-Math.PI / 2);
         const posAttr = groundGeo.attributes.position;
         for (let i = 0; i < posAttr.count; i++) {
@@ -3524,33 +3662,26 @@ MultiKit.VERSION = MK_VERSION;
         ground.receiveShadow = true;
         scene.add(ground);
 
-        // Asphalt Road Network connecting North-South and West-East POIs
-        const roadMat = new THREE.MeshStandardMaterial({ color: 0x4b5466, roughness: 0.9 });
-        const lineMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
-        const roadNS = new THREE.Mesh(new THREE.PlaneGeometry(9, ARENA_SIZE - 8), roadMat);
-        roadNS.rotation.x = -Math.PI / 2;
-        roadNS.position.y = 0.02;
-        roadNS.receiveShadow = true;
-        scene.add(roadNS);
-
-        const roadWE = new THREE.Mesh(new THREE.PlaneGeometry(ARENA_SIZE - 8, 9), roadMat);
-        roadWE.rotation.x = -Math.PI / 2;
-        roadWE.position.y = 0.025;
-        roadWE.receiveShadow = true;
-        scene.add(roadWE);
-
-        for (let r = -95; r <= 95; r += 10) {
-          if (Math.abs(r) < 12) continue;
-          const dash1 = new THREE.Mesh(new THREE.PlaneGeometry(0.35, 4.2), lineMat);
-          dash1.rotation.x = -Math.PI / 2;
-          dash1.position.set(0, 0.035, r);
-          scene.add(dash1);
-
-          const dash2 = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 0.35), lineMat);
-          dash2.rotation.x = -Math.PI / 2;
-          dash2.position.set(r, 0.035, 0);
-          scene.add(dash2);
-        }
+        // 도로망 (아스팔트 + 노란 점선): 선분마다 판 하나씩, 모두 합쳐 그리기 호출 2번
+        const roadParts = [], dashParts = [];
+        ROADS.forEach(([x1, z1, x2, z2, w], idx) => {
+          const len = Math.hypot(x2 - x1, z2 - z1);
+          const yaw = Math.atan2(x2 - x1, z2 - z1);
+          const mx = (x1 + x2) / 2, mz = (z1 + z2) / 2;
+          // 겹치는 곳에서 깜빡이지 않게 도로마다 높이를 아주 조금씩 다르게
+          roadParts.push({ g: BOX(w, 0.02, len + w * 0.6), c: 0x4b5466, p: [mx, 0.02 + idx * 0.002, mz], r: [0, yaw, 0] });
+          const dx = (x2 - x1) / len, dz = (z2 - z1) / len;
+          for (let t = 8; t <= len - 8; t += 10) {
+            const px = x1 + dx * t, pz = z1 + dz * t;
+            // 다른 도로와 만나는 곳에는 점선을 그리지 않음
+            if (ROADS.some((r2, j) => j !== idx && distToSegment(px, pz, r2) < r2[4] / 2 + 2)) continue;
+            dashParts.push({ g: BOX(0.35, 0.01, 4.2), c: 0xfacc15, p: [px, 0.05 + idx * 0.002, pz], r: [0, yaw, 0] });
+          }
+        });
+        const roadMesh = new THREE.Mesh(mergeParts(roadParts), M().cloth);
+        roadMesh.receiveShadow = true;
+        scene.add(roadMesh);
+        scene.add(new THREE.Mesh(mergeParts(dashParts), M().basicVC));
 
         // Arena Boundary Walls
         const wallMat = new THREE.MeshStandardMaterial({ color: 0x465569, roughness: 0.85 });
@@ -3598,7 +3729,7 @@ MultiKit.VERSION = MK_VERSION;
         scene.add(planeMesh);
 
         // Blue Zone Cylinder
-        const bzGeo = new THREE.CylinderGeometry(1, 1, 38, 48, 1, true);
+        const bzGeo = new THREE.CylinderGeometry(1, 1, 38, 128, 1, true);
         const bzMat = new THREE.MeshBasicMaterial({
           color: 0x2563eb, transparent: true, opacity: 0.28, side: THREE.DoubleSide, depthWrite: false
         });
@@ -3606,7 +3737,7 @@ MultiKit.VERSION = MK_VERSION;
         blueZoneMesh.position.y = 19;
         scene.add(blueZoneMesh);
 
-        const ringGeo = new THREE.RingGeometry(0.98, 1.0, 48);
+        const ringGeo = new THREE.RingGeometry(0.992, 1.0, 160);
         const ringMat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, transparent: true, opacity: 0.75 });
         safeZoneRing = new THREE.Mesh(ringGeo, ringMat);
         safeZoneRing.rotation.x = -Math.PI / 2;
@@ -3662,28 +3793,6 @@ MultiKit.VERSION = MK_VERSION;
         return tex;
       }
 
-      function makeContainerTexture(mainHex, stripeHex) {
-        const c = document.createElement('canvas');
-        c.width = 256; c.height = 128;
-        const g = c.getContext('2d');
-        g.fillStyle = mainHex;
-        g.fillRect(0, 0, 256, 128);
-        // Corrugated vertical ribs
-        for (let x = 0; x < 256; x += 8) {
-          g.fillStyle = (x / 8) % 2 === 0 ? 'rgba(0,0,0,0.18)' : 'rgba(255,255,255,0.08)';
-          g.fillRect(x, 8, 4, 112);
-        }
-        // Frame border & hazard stripe
-        g.strokeStyle = 'rgba(0,0,0,0.45)';
-        g.lineWidth = 8;
-        g.strokeRect(4, 4, 248, 120);
-        g.fillStyle = stripeHex;
-        g.fillRect(16, 52, 64, 22);
-        const tex = new THREE.CanvasTexture(c);
-        tex.needsUpdate = true;
-        return tex;
-      }
-
       function makeCrateTexture() {
         const c = document.createElement('canvas');
         c.width = 128; c.height = 128;
@@ -3704,8 +3813,6 @@ MultiKit.VERSION = MK_VERSION;
         return new THREE.CanvasTexture(c);
       }
 
-      // 맵 소품 중 장애물·덤불 메시 (부서진 상자 포함) — 다시 만들 때 GPU 자원까지 해제
-      const arenaRoots = [];
 
       function removeSmokeCloud(sc) {
         sc.meshes.forEach(m => scene.remove(m));
@@ -3721,36 +3828,544 @@ MultiKit.VERSION = MK_VERSION;
         if (db.beacon) scene.remove(db.beacon);
       }
 
+      // ==========================================
+      // 맵 구조물 모형 (정점 색으로 칠해 한 덩어리 → 맵을 만들 때 60m 구역별로 다시 합쳐짐)
+      //   모든 모형은 바닥이 y=0, 앞(문·경사로 쪽)이 +z
+      // ==========================================
+      // 삼각기둥 (지붕 박공): 단면은 x-y 평면의 삼각형(밑변 w, 높이 ht), z 방향으로 d 만큼
+      function prismGeo(w, ht, d) {
+        const v = [];
+        const tri = (a, b, c, out) => {
+          const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+          const wx = c[0] - a[0], wy = c[1] - a[1], wz = c[2] - a[2];
+          const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+          if (nx * out[0] + ny * out[1] + nz * out[2] < 0) v.push(...a, ...c, ...b);
+          else v.push(...a, ...b, ...c);
+        };
+        const z0 = -d / 2, z1 = d / 2, hw = w / 2;
+        const A = (z) => [-hw, 0, z], B = (z) => [hw, 0, z], C = (z) => [0, ht, z];
+        tri(A(z1), B(z1), C(z1), [0, 0, 1]);
+        tri(A(z0), B(z0), C(z0), [0, 0, -1]);
+        tri(B(z0), C(z0), C(z1), [1, 1, 0]); tri(B(z0), C(z1), B(z1), [1, 1, 0]);
+        tri(A(z0), C(z1), C(z0), [-1, 1, 0]); tri(A(z0), A(z1), C(z1), [-1, 1, 0]);
+        tri(A(z0), B(z0), B(z1), [0, -1, 0]); tri(A(z0), B(z1), A(z1), [0, -1, 0]);
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+        g.computeVertexNormals();
+        return g;
+      }
+      // 박공지붕 판 두 장 + 삼각 벽 (벽 높이 h 위, 처마 overhang)
+      function gableRoofParts(w, d, h, wallCol, roofCol, pitch = 0.5) {
+        const ht = (w / 2) * Math.tan(pitch);
+        const s = w / 2 + 0.45;
+        const L = s / Math.cos(pitch) + 0.1;
+        const parts = [{ g: prismGeo(w, ht, d), c: wallCol, p: [0, h, 0] }];
+        const yEave = h - 0.45 * Math.tan(pitch);
+        for (const sgn of [-1, 1]) {
+          const cx = sgn * (-s / 2), cy = (yEave + h + ht) / 2 + 0.1;
+          parts.push({ g: BOX(L, 0.2, d + 0.7), c: roofCol, p: [-cx, cy, 0], r: [0, 0, -sgn * pitch] });
+        }
+        return { parts, top: h + ht };
+      }
+      // 창문 (흰 틀 + 하늘색 유리) — face: 'z' 면(앞뒤) 또는 'x' 면(옆)
+      function windowParts(x, y, z, face, size = 0.9) {
+        const fw = face === 'z' ? [size + 0.2, size + 0.2, 0.1] : [0.1, size + 0.2, size + 0.2];
+        const gw = face === 'z' ? [size, size, 0.14] : [0.14, size, size];
+        return [
+          { g: BOX(...fw), c: 0xf8fafc, p: [x, y, z] },
+          { g: BOX(...gw), c: 0x7dd3fc, p: [x, y, z] },
+          { g: BOX(face === 'z' ? size : 0.16, 0.06, face === 'z' ? 0.16 : size), c: 0xf8fafc, p: [x, y, z] }
+        ];
+      }
+
+      const HOUSE_STYLES = [
+        { wall: 0xfef3c7, roof: 0xb91c1c, trim: 0x78350f },
+        { wall: 0xbfdbfe, roof: 0x1e3a8a, trim: 0x1e293b },
+        { wall: 0xfecdd3, roof: 0x7c2d12, trim: 0x57534e },
+        { wall: 0xd9f99d, roof: 0x166534, trim: 0x3f3f46 }
+      ];
+      // 집: 박공지붕 · 굴뚝 · 창문 · 문. v=4 는 평평한 지붕 가게 (주유소)
+      function houseGeo(v) {
+        return cachedGeo(`st:house:${v}`, () => {
+          const w = 7, d = 6, h = 3.2;
+          if (v === 4) {
+            return mergeParts([
+              { g: BOX(w + 0.3, 0.3, d + 0.3), c: 0x6b7280, p: [0, 0.15, 0] },
+              { g: BOX(w, h, d), c: 0xf8fafc, p: [0, h / 2, 0] },
+              { g: BOX(w + 0.6, 0.35, d + 0.6), c: 0xdc2626, p: [0, h + 0.15, 0] },
+              { g: BOX(4.2, 0.9, 0.2), c: 0xfacc15, p: [0, h + 0.75, d / 2 + 0.2] },
+              { g: BOX(3.6, 0.5, 0.22), c: 0xdc2626, p: [0, h + 0.75, d / 2 + 0.22] },
+              { g: BOX(2.6, 1.8, 0.12), c: 0x7dd3fc, p: [-1.6, 1.3, d / 2 + 0.04] },
+              { g: BOX(1.2, 2.2, 0.12), c: 0x334155, p: [1.9, 1.1, d / 2 + 0.04] },
+              ...windowParts(-w / 2 - 0.02, 1.8, 0, 'x'), ...windowParts(w / 2 + 0.02, 1.8, 0, 'x')
+            ]);
+          }
+          const st = HOUSE_STYLES[v % HOUSE_STYLES.length];
+          const roof = gableRoofParts(w, d, h, st.wall, st.roof);
+          return mergeParts([
+            { g: BOX(w + 0.3, 0.3, d + 0.3), c: 0x9ca3af, p: [0, 0.15, 0] },
+            { g: BOX(w, h, d), c: st.wall, p: [0, h / 2, 0] },
+            { g: BOX(w + 0.08, 0.18, d + 0.08), c: st.trim, p: [0, h - 0.05, 0] },
+            ...roof.parts,
+            { g: BOX(0.6, 1.6, 0.6), c: 0x7f1d1d, p: [w * 0.25, h + 1.1, -d * 0.2] },
+            { g: BOX(0.75, 0.15, 0.75), c: 0x44403c, p: [w * 0.25, h + 1.95, -d * 0.2] },
+            { g: BOX(1.2, 2.2, 0.12), c: st.trim, p: [w * 0.2, 1.1, d / 2 + 0.04] },
+            { g: SPH(0.07, 6, 4), c: 0xfacc15, p: [w * 0.2 + 0.4, 1.1, d / 2 + 0.12] },
+            { g: BOX(1.8, 0.15, 1.0), c: st.trim, p: [w * 0.2, 2.45, d / 2 + 0.45] },
+            ...windowParts(-w * 0.22, 1.8, d / 2 + 0.02, 'z'),
+            ...windowParts(-w * 0.22, 1.8, -d / 2 - 0.02, 'z'), ...windowParts(w * 0.22, 1.8, -d / 2 - 0.02, 'z'),
+            ...windowParts(-w / 2 - 0.02, 1.8, 0, 'x'), ...windowParts(w / 2 + 0.02, 1.8, 0, 'x'),
+            { g: BOX(1.2, 0.35, 0.4), c: 0x92400e, p: [-w * 0.22, 1.12, d / 2 + 0.22] },
+            { g: SPH(0.16, 6, 4), c: 0xf472b6, p: [-w * 0.22 - 0.35, 1.38, d / 2 + 0.22] },
+            { g: SPH(0.16, 6, 4), c: 0xfacc15, p: [-w * 0.22 + 0.35, 1.38, d / 2 + 0.22] }
+          ]);
+        });
+      }
+
+      // 창고 (판자 벽 + 기울어진 지붕). v: 0 나무 · 1 초록 · 2 리조트 줄무늬 · 3 회색 철판
+      function shedGeo(v) {
+        return cachedGeo(`st:shed:${v}`, () => {
+          const w = 4.2, d = 3.6, h = 2.6;
+          const cols = [[0x92400e, 0x78350f, 0x57534e], [0x4d7c0f, 0x365314, 0x3f3f46], [0xf8fafc, 0x38bdf8, 0x0ea5e9], [0x94a3b8, 0x64748b, 0x334155]][v % 4];
+          const parts = [
+            { g: BOX(w, h, d), c: cols[0], p: [0, h / 2, 0] },
+            { g: BOX(w + 0.6, 0.18, d + 0.7), c: cols[2], p: [0, h + 0.25, 0], r: [0.16, 0, 0] },
+            { g: BOX(1.3, 2.0, 0.1), c: cols[1], p: [0.6, 1.0, d / 2 + 0.03] },
+            { g: BOX(0.12, 2.0, 0.12), c: 0xf8fafc, p: [0.6, 1.0, d / 2 + 0.09], r: [0, 0, 0.55] }
+          ];
+          for (let x = -w / 2 + 0.35; x < w / 2; x += 0.7) {
+            parts.push({ g: BOX(0.09, h, 0.06), c: cols[1], p: [x, h / 2, d / 2 + 0.02] });
+            parts.push({ g: BOX(0.09, h, 0.06), c: cols[1], p: [x, h / 2, -d / 2 - 0.02] });
+          }
+          return mergeParts(parts);
+        });
+      }
+
+      // 감시탑: 판자로 둘러싼 받침(높이 5m, 올라설 수 있음) + 난간 + 지붕 + 경사로(+z)
+      const TOWER = { w: 4.2, d: 4.2, h: 5, rampLen: 10, rampW: 2.4 };
+      function towerGeo() {
+        return cachedGeo('st:tower', () => {
+          const { w, d, h, rampLen, rampW } = TOWER;
+          const wood = 0x8b5a2b, dark = 0x4a2c12;
+          const parts = [{ g: BOX(w - 0.3, h, d - 0.3), c: wood, p: [0, h / 2, 0] }];
+          for (const [x, z] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+            parts.push({ g: BOX(0.42, h + 3.0, 0.42), c: dark, p: [x * (w / 2 - 0.2), (h + 3.0) / 2, z * (d / 2 - 0.2)] });
+          }
+          // 옆면 X 버팀목
+          const diag = Math.hypot(w, h) - 0.4, ang = Math.atan2(h, w);
+          for (const [fx, fz, ry] of [[0, d / 2 - 0.1, 0], [0, -d / 2 + 0.1, 0], [w / 2 - 0.1, 0, Math.PI / 2], [-w / 2 + 0.1, 0, Math.PI / 2]]) {
+            parts.push({ g: BOX(diag, 0.22, 0.12), c: dark, p: [fx, h / 2, fz], r: [0, ry, ang] });
+            parts.push({ g: BOX(diag, 0.22, 0.12), c: dark, p: [fx, h / 2, fz], r: [0, ry, -ang] });
+          }
+          parts.push({ g: BOX(w + 0.6, 0.25, d + 0.6), c: 0xa16207, p: [0, h - 0.1, 0] });
+          // 난간 (경사로 쪽 +z 는 열림)
+          parts.push({ g: BOX(w + 0.5, 0.12, 0.12), c: dark, p: [0, h + 1.0, -d / 2 - 0.2] });
+          parts.push({ g: BOX(0.12, 0.12, d + 0.5), c: dark, p: [-w / 2 - 0.2, h + 1.0, 0] });
+          parts.push({ g: BOX(0.12, 0.12, d + 0.5), c: dark, p: [w / 2 + 0.2, h + 1.0, 0] });
+          parts.push({ g: BOX(w + 0.5, 0.5, 0.08), c: 0xb45309, p: [0, h + 0.4, -d / 2 - 0.2] });
+          // 지붕 (사각뿔)
+          parts.push({ g: new THREE.ConeGeometry(Math.SQRT2 * (w / 2 + 0.6), 1.6, 4, 1), c: 0x7f1d1d, p: [0, h + 3.8, 0], r: [0, Math.PI / 4, 0] });
+          // 경사로 + 손잡이
+          const hyp = Math.hypot(h, rampLen), a = Math.atan2(h, rampLen);
+          parts.push({ g: BOX(rampW, 0.3, hyp), c: 0x9ca3af, p: [0, h / 2 - 0.1, d / 2 + rampLen / 2 - 0.3], r: [a, 0, 0] });
+          for (const sx of [-1, 1]) {
+            parts.push({ g: BOX(0.14, 0.14, hyp), c: dark, p: [sx * (rampW / 2 + 0.1), h / 2 + 0.85, d / 2 + rampLen / 2 - 0.3], r: [a, 0, 0] });
+            for (let t = 0.15; t < 1; t += 0.35) {
+              parts.push({ g: BOX(0.12, 0.9, 0.12), c: dark, p: [sx * (rampW / 2 + 0.1), h * (1 - t) + 0.35, d / 2 + rampLen * t - 0.3] });
+            }
+          }
+          return mergeParts(parts);
+        });
+      }
+
+      // 폐허 담장 조각 [x0, x1, 높이] (z 두께 0.6) — v 마다 다른 모양, 1 은 ㄱ자
+      const RUIN_SEGS = [
+        { a: [[-4.6, -1.6, 2.8], [-0.6, 1.6, 1.7], [2.4, 4.6, 2.3]], b: [] },
+        { a: [[-4.2, 0.8, 2.6], [1.8, 3.6, 1.5]], b: [[-4.2, 0.4, 2.1]] }
+      ];
+      function ruinParts(v) {
+        const R = RUIN_SEGS[v % RUIN_SEGS.length];
+        const segs = R.a.map(([x0, x1, h]) => ({ cx: (x0 + x1) / 2, cz: 0, w: x1 - x0, d: 0.6, h }));
+        for (const [z0, z1, h] of R.b) segs.push({ cx: -4.2 + 0.3, cz: (z0 + z1) / 2 + 0.3, w: 0.6, d: z1 - z0, h });
+        return segs;
+      }
+      function ruinGeo(v) {
+        return cachedGeo(`st:ruin:${v}`, () => {
+          const parts = [];
+          ruinParts(v).forEach((s, i) => {
+            parts.push({ g: BOX(s.w, s.h, s.d), c: 0xc2410c, p: [s.cx, s.h / 2, s.cz] });
+            // 벽돌 줄무늬 + 깨진 윗부분
+            for (let y = 0.45; y < s.h - 0.1; y += 0.5) parts.push({ g: BOX(s.w + 0.04, 0.06, s.d + 0.04), c: 0x9a3412, p: [s.cx, y, s.cz] });
+            const n = Math.max(1, Math.round(Math.max(s.w, s.d) / 1.1));
+            for (let k = 0; k < n; k++) {
+              const t = (k + 0.5) / n - 0.5;
+              const hh = 0.2 + ((k * 7 + i * 3) % 4) * 0.12;
+              parts.push({ g: BOX(s.w > s.d ? s.w / n * 0.8 : s.d * 1.02, hh, s.w > s.d ? s.d * 1.02 : s.d / n * 0.8), c: 0x9ca3af,
+                p: [s.cx + (s.w > s.d ? t * s.w : 0), s.h + hh / 2, s.cz + (s.w > s.d ? 0 : t * s.d)] });
+            }
+          });
+          // 돌무더기
+          [[-1.2, 1.2, 0.5], [2.0, 1.0, 0.4], [0.6, -1.1, 0.45], [-3, -1.0, 0.35]].forEach(([x, z, r]) => {
+            parts.push({ g: new THREE.DodecahedronGeometry(r), c: 0xa8a29e, p: [x, r * 0.5, z], s: [1.2, 0.7, 1] });
+          });
+          return mergeParts(parts);
+        });
+      }
+
+      // 모래주머니 진지 (ㄷ자, 앞 +z 가 열림) + 깃발
+      const OUTPOST_WALLS = [[0, -2.2, 5.4, 1.0], [-2.7, 0, 1.0, 4.4], [2.7, 0, 1.0, 4.4]]; // [cx, cz, w, d], 높이 1.2
+      function outpostGeo() {
+        return cachedGeo('st:outpost', () => {
+          const parts = [];
+          for (const [cx, cz, w, d] of OUTPOST_WALLS) {
+            const along = w > d ? 'x' : 'z', len = Math.max(w, d);
+            const n = Math.round(len / 0.9);
+            for (let row = 0; row < 3; row++) {
+              for (let k = 0; k < n; k++) {
+                const t = (k + 0.5 + (row % 2) * 0.5) / n - 0.5;
+                if (t > 0.5) continue;
+                const px = cx + (along === 'x' ? t * len : 0), pz = cz + (along === 'z' ? t * len : 0);
+                parts.push({ g: BOX(along === 'x' ? 0.88 : 0.95, 0.38, along === 'x' ? 0.95 : 0.88), c: (row + k) % 2 ? 0xd6c79a : 0xc2b280, p: [px, 0.21 + row * 0.4, pz] });
+              }
+            }
+          }
+          parts.push({ g: CYL(0.05, 0.05, 4.2, 6), c: 0x6b7280, p: [-2.7, 2.1, -2.2] });
+          parts.push({ g: BOX(1.2, 0.75, 0.04), c: 0xdc2626, p: [-2.08, 3.75, -2.2] });
+          parts.push({ g: RB(0.9, 0.5, 0.6, 0.05), c: 0x3f6212, p: [1.2, 0.25, -1.2] });
+          return mergeParts(parts);
+        });
+      }
+
+      // 컨테이너 (골판 + 문 쪽 손잡이). 길이 방향 x
+      const CONT_COLORS = [0xdc2626, 0x2563eb, 0xd97706, 0x059669, 0x7c3aed, 0x0891b2];
+      function containerParts(cx, cy, cz, col) {
+        const L = 6.1, H = 2.6, W = 2.45;
+        const parts = [{ g: BOX(L, H, W), c: col, p: [cx, cy + H / 2, cz] }];
+        const dark = shade(col, 0.7);
+        for (let x = -L / 2 + 0.35; x < L / 2 - 0.2; x += 0.5) {
+          parts.push({ g: BOX(0.16, H - 0.3, W + 0.08), c: dark, p: [cx + x, cy + H / 2, cz] });
+        }
+        parts.push({ g: BOX(L + 0.06, 0.18, W + 0.1), c: 0x334155, p: [cx, cy + H - 0.09, cz] });
+        parts.push({ g: BOX(L + 0.06, 0.18, W + 0.1), c: 0x334155, p: [cx, cy + 0.09, cz] });
+        for (const z of [-0.5, 0.5]) parts.push({ g: BOX(0.08, H - 0.4, 0.07), c: 0xe2e8f0, p: [cx + L / 2 + 0.05, cy + H / 2, cz + z] });
+        parts.push({ g: BOX(0.05, 0.5, 1.6), c: 0xf8fafc, p: [cx - L / 2 - 0.03, cy + H * 0.7, cz] });
+        return parts;
+      }
+      function containersGeo(v, side) {
+        return cachedGeo(`st:cont:${v}:${side}`, () => {
+          const c = (k) => CONT_COLORS[(k + side * 2 + v) % CONT_COLORS.length];
+          if (v % 2 === 0) return mergeParts(containerParts(0, 0, 0, c(0)));
+          return mergeParts([...containerParts(0, 0, -1.25, c(0)), ...containerParts(0, 0, 1.25, c(1)), ...containerParts(0.3, 2.6, 0, c(2))]);
+        });
+      }
+
+      // 바위 무리 [x, z, 반지름, 높이 비율]
+      const ROCK_SETS = [
+        [[0, 0, 1.9, 0.9], [2.4, 1.2, 1.2, 0.8], [-2.0, 1.4, 1.0, 0.7]],
+        [[0, 0, 2.4, 0.75], [-2.6, -0.8, 1.3, 1.0]],
+        [[0, 0, 1.5, 1.4], [2.0, -0.6, 1.1, 0.9], [-1.4, 1.8, 0.9, 0.8], [0.6, 2.2, 0.7, 0.7]],
+        [[0, 0, 2.0, 1.1], [2.2, 1.6, 1.4, 0.7]]
+      ];
+      function rocksGeo(v) {
+        return cachedGeo(`st:rocks:${v}`, () => mergeParts(ROCK_SETS[v % ROCK_SETS.length].map(([x, z, r, sy], i) => ({
+          g: new THREE.DodecahedronGeometry(r, 0), c: [0x78716c, 0x8b8580, 0x6b6560][i % 3], p: [x, r * sy * 0.75, z], s: [1.15, sy, 1], r: [0, i * 1.3, 0]
+        }))));
+      }
+
+      // 곡물 저장탑 (원통 + 원뿔 지붕 + 사다리)
+      function siloGeo() {
+        return cachedGeo('st:silo', () => {
+          const parts = [
+            { g: CYL(2.1, 2.2, 9, 18), c: 0xe2e8f0, p: [0, 4.5, 0] },
+            { g: new THREE.ConeGeometry(2.3, 1.6, 18), c: 0x94a3b8, p: [0, 9.8, 0] }
+          ];
+          for (const y of [1.5, 4.5, 7.5]) parts.push({ g: CYL(2.16, 2.16, 0.25, 18), c: 0xdc2626, p: [0, y, 0] });
+          parts.push({ g: BOX(0.08, 9, 0.08), c: 0x475569, p: [-0.3, 4.5, 2.2] }, { g: BOX(0.08, 9, 0.08), c: 0x475569, p: [0.3, 4.5, 2.2] });
+          for (let y = 0.4; y < 9; y += 0.45) parts.push({ g: BOX(0.6, 0.05, 0.05), c: 0x475569, p: [0, y, 2.2] });
+          return mergeParts(parts);
+        });
+      }
+      // 건초 더미 (둥근 건초 3개 + 네모 건초 2단)
+      const HAY_BLOCKS = [[-1.6, 0, 1.4, 1.4, 1.5], [1.4, 0.4, 2.2, 1.6, 1.2]]; // [cx, cz, w, d, h] 충돌용
+      function hayGeo() {
+        return cachedGeo('st:hay', () => {
+          const parts = [];
+          for (const [x, z] of [[-1.6, -0.75], [-1.6, 0.75]]) {
+            parts.push({ g: CYL(0.72, 0.72, 1.4, 14), c: 0xeab308, p: [x, 0.72, z], r: [0, 0, Math.PI / 2] });
+            parts.push({ g: CYL(0.5, 0.5, 1.42, 12), c: 0xca8a04, p: [x, 0.72, z], r: [0, 0, Math.PI / 2] });
+          }
+          parts.push({ g: BOX(2.2, 0.6, 1.6), c: 0xfacc15, p: [1.4, 0.3, 0.4] }, { g: BOX(2.0, 0.6, 1.4), c: 0xeab308, p: [1.4, 0.9, 0.4] });
+          parts.push({ g: BOX(2.22, 0.06, 0.06), c: 0x92400e, p: [1.4, 0.3, 1.21] }, { g: BOX(2.02, 0.06, 0.06), c: 0x92400e, p: [1.4, 0.9, 1.11] });
+          return mergeParts(parts);
+        });
+      }
+      // 활주로 (평평한 판 + 흰 선) — 길이 64m, 폭 12m, x 방향
+      function runwayGeo() {
+        return cachedGeo('st:runway', () => {
+          const parts = [{ g: BOX(64, 0.04, 12), c: 0x3f4654, p: [0, 0.03, 0] }];
+          for (let x = -28; x <= 28; x += 8) parts.push({ g: BOX(4.5, 0.02, 0.45), c: 0xf8fafc, p: [x, 0.06, 0] });
+          for (const z of [-5.4, 5.4]) parts.push({ g: BOX(64, 0.02, 0.3), c: 0xf8fafc, p: [0, 0.06, z] });
+          for (let z = -4.2; z <= 4.2; z += 1.4) parts.push({ g: BOX(3, 0.02, 0.7), c: 0xf8fafc, p: [-29, 0.06, z] });
+          return mergeParts(parts);
+        });
+      }
+      // 추락한 비행기 잔해
+      function wreckGeo() {
+        return cachedGeo('st:wreck', () => mergeParts([
+          { g: CYL(1.3, 1.1, 9, 14), c: 0xcbd5e1, p: [0, 1.25, 0], r: [0, 0, Math.PI / 2 + 0.06] },
+          { g: new THREE.ConeGeometry(1.3, 2.2, 14), c: 0x94a3b8, p: [-5.5, 1.5, 0], r: [0, 0, Math.PI / 2] },
+          { g: BOX(2.4, 0.2, 9), c: 0x94a3b8, p: [0.6, 1.0, 0.8], r: [0.12, 0.25, 0] },
+          { g: BOX(1.4, 2.0, 0.2), c: 0x1d4ed8, p: [4.2, 2.8, 0] },
+          { g: CYL(0.5, 0.5, 1.6, 10), c: 0x1f2937, p: [0.8, 0.6, 4.6], r: [0, 0, Math.PI / 2] },
+          { g: BOX(1.6, 0.5, 1.4), c: 0x475569, p: [-2.2, 0.25, -3.0], r: [0, 0.7, 0.3] },
+          { g: new THREE.DodecahedronGeometry(0.8), c: 0x292524, p: [2.4, 0.4, -1.6] }
+        ]));
+      }
+      // 송신탑 (24m 철골 + 빨강·흰 띠 + 접시)
+      function mastGeo() {
+        return cachedGeo('st:mast', () => {
+          const parts = [{ g: BOX(3.4, 0.4, 3.4), c: 0x6b7280, p: [0, 0.2, 0] }];
+          const H = 24;
+          for (const [x, z] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+            parts.push({ g: BOX(0.18, H, 0.18), c: 0x9ca3af, p: [x * 1.1, H / 2, z * 1.1], r: [z * 0.035, 0, -x * 0.035] });
+          }
+          for (let y = 2; y < H; y += 3) {
+            const k = 1.1 - (y / H) * 0.8;
+            const col = Math.floor(y / 3) % 2 ? 0xdc2626 : 0xf8fafc;
+            parts.push({ g: BOX(2 * k + 0.2, 0.16, 0.16), c: col, p: [0, y, k] }, { g: BOX(2 * k + 0.2, 0.16, 0.16), c: col, p: [0, y, -k] });
+            parts.push({ g: BOX(0.16, 0.16, 2 * k + 0.2), c: col, p: [k, y, 0] }, { g: BOX(0.16, 0.16, 2 * k + 0.2), c: col, p: [-k, y, 0] });
+          }
+          parts.push({ g: new THREE.ConeGeometry(1.4, 0.6, 14, 1, true), c: 0xe2e8f0, p: [0.6, 18, 0.9], r: [Math.PI * 0.4, 0, 0] });
+          parts.push({ g: SPH(0.35, 8, 6), c: 0xef4444, p: [0, H + 0.4, 0] });
+          return mergeParts(parts);
+        });
+      }
+      // 주유소 지붕 + 주유기 2대
+      const PUMP_SPOTS = [[-2.4, 0], [2.4, 0]];
+      function pumpsGeo() {
+        return cachedGeo('st:pumps', () => {
+          const parts = [
+            { g: BOX(13, 0.5, 9), c: 0xf8fafc, p: [0, 4.6, 0] },
+            { g: BOX(13.05, 0.3, 9.05), c: 0xdc2626, p: [0, 4.4, 0] },
+            { g: BOX(14, 0.15, 10), c: 0x9ca3af, p: [0, 0.07, 0] }
+          ];
+          for (const [x, z] of [[-5.5, -3.5], [5.5, -3.5], [-5.5, 3.5], [5.5, 3.5]]) parts.push({ g: BOX(0.4, 4.4, 0.4), c: 0xe5e7eb, p: [x, 2.2, z] });
+          for (const [x, z] of PUMP_SPOTS) {
+            parts.push({ g: BOX(1.8, 0.25, 3.2), c: 0x6b7280, p: [x, 0.2, z] });
+            parts.push({ g: RB(0.8, 1.6, 0.6, 0.08), c: 0xdc2626, p: [x, 1.1, z] });
+            parts.push({ g: BOX(0.6, 0.4, 0.62), c: 0x1f2937, p: [x, 1.4, z] });
+            parts.push({ g: CYL(0.04, 0.04, 0.9, 6), c: 0x111827, p: [x + 0.45, 0.9, z], r: [0, 0, 0.3] });
+          }
+          return mergeParts(parts);
+        });
+      }
+      // 리조트 파라솔 + 선베드 2개 (장식만)
+      function umbrellaGeo() {
+        return cachedGeo('st:umbrella', () => {
+          const parts = [{ g: CYL(0.06, 0.06, 2.6, 6), c: 0xf8fafc, p: [0, 1.3, 0] }];
+          for (let i = 0; i < 8; i++) {
+            parts.push({ g: new THREE.ConeGeometry(1.8, 0.7, 8, 1, true, (i / 8) * Math.PI * 2, Math.PI / 4), c: i % 2 ? 0xf472b6 : 0xf8fafc, p: [0, 2.7, 0] });
+          }
+          for (const x of [-1.6, 1.6]) {
+            parts.push({ g: BOX(0.8, 0.12, 2.0), c: 0x38bdf8, p: [x, 0.4, 0.6] });
+            parts.push({ g: BOX(0.8, 0.12, 0.7), c: 0x38bdf8, p: [x, 0.65, -0.55], r: [-0.6, 0, 0] });
+            parts.push({ g: BOX(0.7, 0.35, 1.8), c: 0xe2e8f0, p: [x, 0.18, 0.5] });
+          }
+          return mergeParts(parts);
+        });
+      }
+
+      // ── 구조물 배치 ──
+      const _colGeoMat = {};
+      function colliderGeo() {
+        if (!_colGeoMat.g) {
+          _colGeoMat.g = share(new THREE.BoxGeometry(1, 1, 1));
+          _colGeoMat.m = share(new THREE.MeshBasicMaterial({ visible: false }));
+        }
+        return _colGeoMat;
+      }
+      // 보이지 않는 충돌 상자 (아래 y0 부터 높이 h). 시야·카메라 판정도 이 상자로
+      function addCollider(cx, y0, cz, w, h, d) {
+        const { g, m: mat } = colliderGeo();
+        const m = new THREE.Mesh(g, mat);
+        m.scale.set(w, h, d);
+        m.position.set(cx, y0 + h / 2, cz);
+        m.updateMatrixWorld(true);
+        scene.add(m);
+        obstacles.push({ mesh: m, box: new THREE.Box3().setFromObject(m), height: y0 + h, destructible: false });
+      }
+      // 구조물 기준 좌표 → 맵 좌표 (side × 90° 돌림, three.js 의 rotation.y 와 같은 방향)
+      function rotLocal(st, lx, lz) {
+        const a = st.side * Math.PI / 2, c = Math.round(Math.cos(a)), s = Math.round(Math.sin(a));
+        return [st.x + lx * c + lz * s, st.z - lx * s + lz * c];
+      }
+      function addLocalCollider(st, lx, y0, lz, w, h, d) {
+        const [x, z] = rotLocal(st, lx, lz);
+        if (st.side % 2) addCollider(x, y0, z, d, h, w);
+        else addCollider(x, y0, z, w, h, d);
+      }
+      function addLootSpot(st, lx, lz) {
+        lootSpots.push(rotLocal(st, lx, lz));
+      }
+      // 경사로 + 올라설 수 있는 지붕 (판정용). side: 'south' | 'north' | 'east' | 'west'
+      function addWalkableRoof(cx, cz, w, d, h, side, rLen, rW) {
+        platforms.push({ minX: cx - w / 2, maxX: cx + w / 2, minZ: cz - d / 2, maxZ: cz + d / 2, y: h });
+        if (side === 'south') ramps.push({ minX: cx - rW / 2, maxX: cx + rW / 2, minZ: cz + d / 2 - 0.5, maxZ: cz + d / 2 + rLen, axis: 'z', start: cz + d / 2 + rLen, end: cz + d / 2, h });
+        else if (side === 'north') ramps.push({ minX: cx - rW / 2, maxX: cx + rW / 2, minZ: cz - d / 2 - rLen, maxZ: cz - d / 2 + 0.5, axis: 'z', start: cz - d / 2 - rLen, end: cz - d / 2, h });
+        else if (side === 'east') ramps.push({ minX: cx + w / 2 - 0.5, maxX: cx + w / 2 + rLen, minZ: cz - rW / 2, maxZ: cz + rW / 2, axis: 'x', start: cx + w / 2 + rLen, end: cx + w / 2, h });
+        else ramps.push({ minX: cx - w / 2 - rLen, maxX: cx - w / 2 + 0.5, minZ: cz - rW / 2, maxZ: cz + rW / 2, axis: 'x', start: cx - w / 2 - rLen, end: cx - w / 2, h });
+      }
+      const SIDE_NAMES = ['south', 'east', 'north', 'west']; // +z 를 side × 90° 돌린 방향
+
+      function placeStructure(st) {
+        let geo = null;
+        const y = 0;
+        switch (st.type) {
+          case 'house':
+            geo = houseGeo(st.v);
+            addLocalCollider(st, 0, 0, 0, 7.3, st.v === 4 ? 3.6 : 5.1, 6.3);
+            addLootSpot(st, 1.4, 4.6);
+            break;
+          case 'shed':
+            geo = shedGeo(st.v);
+            addLocalCollider(st, 0, 0, 0, 4.4, 2.9, 3.8);
+            addLootSpot(st, -0.6, 3.4);
+            break;
+          case 'tower': {
+            geo = towerGeo();
+            addLocalCollider(st, 0, 0, 0, TOWER.w, TOWER.h, TOWER.d);
+            const [cx, cz] = rotLocal(st, 0, 0);
+            addWalkableRoof(cx, cz, TOWER.w, TOWER.d, TOWER.h, SIDE_NAMES[st.side % 4], TOWER.rampLen, TOWER.rampW);
+            addLootSpot(st, 0, 0); // 감시탑 위 (높이는 바닥 판정이 알아서)
+            break;
+          }
+          case 'ruin':
+            geo = ruinGeo(st.v);
+            for (const s of ruinParts(st.v)) addLocalCollider(st, s.cx, 0, s.cz, s.w, s.h, s.d);
+            addLootSpot(st, 0.5, 1.8);
+            break;
+          case 'outpost':
+            geo = outpostGeo();
+            for (const [cx, cz, w, d] of OUTPOST_WALLS) addLocalCollider(st, cx, 0, cz, w, 1.2, d);
+            addLootSpot(st, 0, 0.2);
+            break;
+          case 'containers':
+            geo = containersGeo(st.v % 2, st.side);
+            if (st.v % 2 === 0) addLocalCollider(st, 0, 0, 0, 6.2, 2.6, 2.6);
+            else { addLocalCollider(st, 0, 0, 0, 6.2, 2.6, 5.1); addLocalCollider(st, 0.3, 2.6, 0, 6.2, 2.6, 2.6); }
+            addLootSpot(st, 0, st.v % 2 ? 4.2 : 2.6);
+            break;
+          case 'rocks':
+            geo = rocksGeo(st.v);
+            for (const [x, z, r, sy] of ROCK_SETS[st.v % ROCK_SETS.length]) {
+              if (r >= 1.0) addLocalCollider(st, x, 0, z, r * 1.9, r * sy * 1.5, r * 1.6);
+            }
+            addLootSpot(st, 0, -3.4);
+            break;
+          case 'crates':
+            for (const [lx, lz, ly] of [[-1.2, 0, 0.9], [1.2, 0.3, 0.9], [0, -1.4, 0.9]]) {
+              const [x, z] = rotLocal(st, lx, lz);
+              crateSpots.push([x, ly, z]);
+            }
+            return;
+          case 'silo':
+            geo = siloGeo();
+            addLocalCollider(st, 0, 0, 0, 4.3, 10.4, 4.3);
+            break;
+          case 'hay':
+            geo = hayGeo();
+            for (const [cx, cz, w, d, h] of HAY_BLOCKS) addLocalCollider(st, cx, 0, cz, w, h, d);
+            addLootSpot(st, 0, 2.4);
+            break;
+          case 'runway':
+            geo = runwayGeo();
+            break;
+          case 'wreck':
+            geo = wreckGeo();
+            addLocalCollider(st, 0, 0, 0, 9.5, 2.6, 2.6);
+            addLootSpot(st, 0, 3.2);
+            break;
+          case 'mast':
+            geo = mastGeo();
+            addLocalCollider(st, 0, 0, 0, 2.6, 24, 2.6);
+            break;
+          case 'pumps':
+            geo = pumpsGeo();
+            for (const [x, z] of PUMP_SPOTS) addLocalCollider(st, x, 0, z, 1.8, 1.9, 3.2);
+            for (const [x, z] of [[-5.5, -3.5], [5.5, -3.5], [-5.5, 3.5], [5.5, 3.5]]) addLocalCollider(st, x, 0, z, 0.4, 4.4, 0.4);
+            addLootSpot(st, 0, 0);
+            break;
+          case 'umbrella':
+            geo = umbrellaGeo();
+            break;
+          default:
+            return;
+        }
+        const m = new THREE.Mesh(geo, M().cloth);
+        m.position.set(st.x, y, st.z);
+        m.rotation.y = st.side * Math.PI / 2;
+        m.castShadow = st.type !== 'runway';
+        m.receiveShadow = true;
+        addDecorMesh(m);
+      }
+
+      // ── 맵 만들기 ──
+      //   움직이지 않는 맵(지형 위 건물·구조물·나무)은 처음 한 번만 만들고, 매치마다 나무상자만 다시 깖
+      let staticMapBuilt = false;
+      let staticObstacleCount = 4;
+      const crateSpots = [];   // [x, y, z] 나무상자 자리 (고정)
+      const lootSpots = [];    // [x, z] 구조물 옆 아이템 자리 (매치마다 일부에만 아이템)
+      const crateRoots = [];
+      let crateTexShared = null;
+
       function buildArenaProps() {
-        obstacles.length = Math.min(obstacles.length, 4); // 경계벽 4개만 남김
-        while (envDecorMeshes.length > 0) disposeObject(envDecorMeshes.pop());
-        while (arenaRoots.length > 0) disposeObject(arenaRoots.pop());
-        platforms.length = 0;
-        ramps.length = 0;
-        bushes.length = 0;
         smokeClouds.forEach(removeSmokeCloud);
         smokeClouds.length = 0;
         airdrops.forEach(removeAirdrop);
         airdrops.length = 0;
         deathBoxes.forEach(removeDeathBox);
         deathBoxes.length = 0;
+        if (!staticMapBuilt) {
+          buildStaticMap();
+          staticMapBuilt = true;
+          staticObstacleCount = obstacles.length;
+        }
+        // 나무상자: 남은 것·부서진 것 모두 지우고 처음 자리에 다시
+        obstacles.length = staticObstacleCount;
+        while (crateRoots.length > 0) disposeObject(crateRoots.pop());
+        if (!crateTexShared) crateTexShared = share(makeCrateTexture());
+        for (const [x, y, z] of crateSpots) {
+          const m = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.8, 2.1), toonMat({ map: crateTexShared }));
+          m.position.set(x, y, z);
+          m.castShadow = true; m.receiveShadow = true;
+          scene.add(m);
+          addOutline(m, 'prop');
+          crateRoots.push(m);
+          obstacles.push({ obId: obstacles.length, mesh: m, box: new THREE.Box3().setFromObject(m), height: y + 0.9, destructible: true, hp: 70, maxHp: 70 });
+        }
         invalidateObstacleCaches();
+      }
 
+      function buildStaticMap() {
         const concreteMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85 });
         const darkMetalMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.6, roughness: 0.4 });
         const roofTrimMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.8 });
         const sandbagMat = new THREE.MeshStandardMaterial({ color: 0xa8a29e, roughness: 0.95 });
-        const crateTex = makeCrateTexture();
-        const crateMat = new THREE.MeshStandardMaterial({ map: crateTex, roughness: 0.85 });
+        const mapRng = mulberry32(MAP_SEED + 7);
 
-        // 1. Detailed Multi-Story Landmark Buildings (5 Distinct Architectural Styles!)
+        // 1. 큰 거점마다 옥상에 올라갈 수 있는 2층 건물 (테마별 장식)
+        const P = (id) => POIS.find(p => p.id === id);
         const deckConfigs = [
-          { cx: 0, cz: 0, w: 16, d: 16, h: 3.4, rampSide: 'south', theme: 'school', wallHex: '#9a3412', winHex: '#38bdf8' },
-          { cx: 0, cz: -66, w: 16, d: 14, h: 3.4, rampSide: 'south', theme: 'military', wallHex: '#3f6212', winHex: '#1e293b' },
-          { cx: -66, cz: 10, w: 14, d: 14, h: 3.2, rampSide: 'east', theme: 'warehouse', wallHex: '#475569', winHex: '#fbbf24' },
-          { cx: 66, cz: -10, w: 14, d: 14, h: 3.2, rampSide: 'west', theme: 'factory', wallHex: '#57534e', winHex: '#f97316' },
-          { cx: 10, cz: 68, w: 16, d: 14, h: 3.2, rampSide: 'west', theme: 'docks', wallHex: '#0f766e', winHex: '#e2e8f0' }
-        ];
+          { id: 'school', w: 16, d: 16, h: 3.4, rampSide: 'south', theme: 'school', wallHex: '#9a3412', winHex: '#38bdf8' },
+          { id: 'military', w: 16, d: 14, h: 3.4, rampSide: 'south', theme: 'military', wallHex: '#3f6212', winHex: '#1e293b' },
+          { id: 'warehouse', w: 14, d: 14, h: 3.2, rampSide: 'east', theme: 'warehouse', wallHex: '#475569', winHex: '#fbbf24' },
+          { id: 'factory', w: 14, d: 14, h: 3.2, rampSide: 'west', theme: 'factory', wallHex: '#57534e', winHex: '#f97316' },
+          { id: 'docks', w: 16, d: 14, h: 3.2, rampSide: 'west', theme: 'docks', wallHex: '#0f766e', winHex: '#e2e8f0' },
+          { id: 'farm', w: 14, d: 12, h: 3.6, rampSide: 'east', theme: 'farm', wallHex: '#991b1b', winHex: '#fde68a' },
+          { id: 'airfield', w: 16, d: 14, h: 3.4, rampSide: 'north', theme: 'airfield', wallHex: '#cbd5e1', winHex: '#0ea5e9' },
+          { id: 'village', w: 14, d: 14, h: 3.4, rampSide: 'south', theme: 'village', wallHex: '#a16207', winHex: '#fef3c7' },
+          { id: 'resort', w: 18, d: 14, h: 3.6, rampSide: 'north', theme: 'resort', wallHex: '#db2777', winHex: '#bae6fd' }
+        ].map(c => Object.assign(c, { cx: P(c.id).cx, cz: P(c.id).cz }));
 
         deckConfigs.forEach(cfg => {
           const facadeTex = makeFacadeTexture(cfg.wallHex, cfg.winHex, 4, 2);
@@ -3782,9 +4397,10 @@ MultiKit.VERSION = MK_VERSION;
 
           // Ground Floor Entrance Canopy & Double Doors on Front/Side
           const doorFrame = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(2.6, 2.3, 0.3), darkMetalMat));
-          doorFrame.position.set(cfg.cx, 1.15, cfg.cz - cfg.d / 2 - 0.05);
+          const doorSign = cfg.rampSide === 'north' ? 1 : -1; // 경사로와 겹치지 않는 쪽에 입구
+          doorFrame.position.set(cfg.cx, 1.15, cfg.cz + doorSign * (cfg.d / 2 + 0.05));
           const awning = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.2, 1.2), roofTrimMat));
-          awning.position.set(cfg.cx, 2.4, cfg.cz - cfg.d / 2 - 0.5);
+          awning.position.set(cfg.cx, 2.4, cfg.cz + doorSign * (cfg.d / 2 + 0.5));
 
           // Rooftop Parapet Half-Walls (with open gap on the ramp side so players can walk onto the roof!)
           const pH = 0.65, pT = 0.35;
@@ -3834,6 +4450,43 @@ MultiKit.VERSION = MK_VERSION;
             pillar.position.set(cfg.cx + 5, cfg.h + 2.6, cfg.cz - 4);
             const boom = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(8.5, 0.65, 0.8), new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.6 })));
             boom.position.set(cfg.cx + 2, cfg.h + 5.0, cfg.cz - 4);
+          } else if (cfg.theme === 'airfield') {
+            // 관제탑 유리 조종실 + 안테나
+            const cab = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(3.2, 2.2, 3.2), new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.4 })));
+            cab.position.set(cfg.cx + 4, cfg.h + 1.1, cfg.cz + 3.5);
+            const capRoof = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.35, 3.8), roofTrimMat));
+            capRoof.position.set(cfg.cx + 4, cfg.h + 2.4, cfg.cz + 3.5);
+            const ant = addDecorMesh(new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 3.5, 6), darkMetalMat));
+            ant.position.set(cfg.cx + 4, cfg.h + 4.2, cfg.cz + 3.5);
+          } else if (cfg.theme === 'farm') {
+            // 풍향계 + 지붕 위 건초
+            const vane = addDecorMesh(new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 3, 6), darkMetalMat));
+            vane.position.set(cfg.cx, cfg.h + 1.5, cfg.cz);
+            const arrow = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.1, 0.25), new THREE.MeshStandardMaterial({ color: 0xfacc15 })));
+            arrow.position.set(cfg.cx, cfg.h + 2.9, cfg.cz);
+            [-3.5, 3.5].forEach(ox => {
+              const bale = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.8, 1.2), new THREE.MeshStandardMaterial({ color: 0xeab308 })));
+              bale.position.set(cfg.cx + ox, cfg.h + 0.4, cfg.cz - 3.5);
+            });
+          } else if (cfg.theme === 'village') {
+            // 마을 회관 종탑
+            const belfry = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(2.4, 3.2, 2.4), new THREE.MeshStandardMaterial({ color: 0xfef3c7 })));
+            belfry.position.set(cfg.cx - 4, cfg.h + 1.6, cfg.cz - 4);
+            const spire = addDecorMesh(new THREE.Mesh(new THREE.ConeGeometry(2.0, 2.4, 4), new THREE.MeshStandardMaterial({ color: 0xb91c1c })));
+            spire.position.set(cfg.cx - 4, cfg.h + 4.4, cfg.cz - 4);
+            spire.rotation.y = Math.PI / 4;
+            const bell = addDecorMesh(new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.6, 0.8, 10), new THREE.MeshStandardMaterial({ color: 0xca8a04 })));
+            bell.position.set(cfg.cx - 4, cfg.h + 2.4, cfg.cz - 2.75);
+          } else if (cfg.theme === 'resort') {
+            // 옥상 수영장 + 파라솔
+            const pool = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(6, 0.3, 4), new THREE.MeshBasicMaterial({ color: 0x38bdf8 })));
+            pool.position.set(cfg.cx + 3, cfg.h + 0.15, cfg.cz - 2);
+            const poolRim = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(6.6, 0.25, 4.6), new THREE.MeshStandardMaterial({ color: 0xf8fafc })));
+            poolRim.position.set(cfg.cx + 3, cfg.h + 0.1, cfg.cz - 2);
+            const para = addDecorMesh(new THREE.Mesh(new THREE.ConeGeometry(1.6, 0.6, 8), new THREE.MeshStandardMaterial({ color: 0xf472b6 })));
+            para.position.set(cfg.cx - 4, cfg.h + 2.3, cfg.cz - 2);
+            const paraPole = addDecorMesh(new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 2.2, 6), darkMetalMat));
+            paraPole.position.set(cfg.cx - 4, cfg.h + 1.1, cfg.cz - 2);
           } else if (cfg.theme === 'warehouse') {
             // Skylight vents on Warehouse roof
             [-3.5, 3.5].forEach(ox => {
@@ -3844,9 +4497,16 @@ MultiKit.VERSION = MK_VERSION;
 
           // Sloped Exterior Stairway / Ramp with Steps & Handrails
           const rLen = 7, rWidth = 3.4;
-          const rampGeo = new THREE.BoxGeometry(cfg.rampSide === 'south' ? rWidth : rLen, 0.3, cfg.rampSide === 'south' ? rLen : rWidth);
+          const alongZ = cfg.rampSide === 'south' || cfg.rampSide === 'north';
+          const rampGeo = new THREE.BoxGeometry(alongZ ? rWidth : rLen, 0.3, alongZ ? rLen : rWidth);
           const rampMesh = new THREE.Mesh(rampGeo, concreteMat);
-          if (cfg.rampSide === 'south') {
+          if (cfg.rampSide === 'north') {
+            const rz = cfg.cz - cfg.d / 2 - rLen / 2 + 0.3;
+            rampMesh.position.set(cfg.cx, cfg.h / 2, rz);
+            rampMesh.rotation.x = -Math.atan2(cfg.h, rLen);
+            addWalkableRoof(cfg.cx, cfg.cz, cfg.w, cfg.d, cfg.h, 'north', rLen, rWidth);
+            platforms.pop(); // 지붕 판정은 위에서 이미 넣음
+          } else if (cfg.rampSide === 'south') {
             const rz = cfg.cz + cfg.d / 2 + rLen / 2 - 0.3;
             rampMesh.position.set(cfg.cx, cfg.h / 2, rz);
             rampMesh.rotation.x = Math.atan2(cfg.h, rLen);
@@ -3877,42 +4537,23 @@ MultiKit.VERSION = MK_VERSION;
           addDecorMesh(rampMesh);
           platforms.push({ mesh: rampMesh, isVisualOnly: true });
 
-          const railGeo = new THREE.BoxGeometry(cfg.rampSide === 'south' ? 0.22 : rLen, 0.9, cfg.rampSide === 'south' ? rLen : 0.22);
+          const railGeo = new THREE.BoxGeometry(alongZ ? 0.22 : rLen, 0.9, alongZ ? rLen : 0.22);
           [-1, 1].forEach(side => {
             const rail = addDecorMesh(new THREE.Mesh(railGeo, darkMetalMat));
             rail.position.copy(rampMesh.position);
             rail.rotation.copy(rampMesh.rotation);
-            if (cfg.rampSide === 'south') rail.position.x += side * (rWidth / 2 + 0.12);
+            if (alongZ) rail.position.x += side * (rWidth / 2 + 0.12);
             else rail.position.z += side * (rWidth / 2 + 0.12);
             rail.position.y += 0.38;
             platforms.push({ mesh: rail, isVisualOnly: true });
           });
         });
 
-        // 2. Corrugated Shipping Containers (Harbor Docks & Warehouse Yards)
-        const contColors = [
-          makeContainerTexture('#dc2626', '#fbbf24'),
-          makeContainerTexture('#2563eb', '#f8fafc'),
-          makeContainerTexture('#d97706', '#0f172a'),
-          makeContainerTexture('#059669', '#fef08a')
-        ];
-        const containers = [
-          [26, 1.6, -24, 9.2, 3.2, 3.8, 0],
-          [-26, 1.6, 24, 3.8, 3.2, 9.2, 1],
-          [28, 1.6, 62, 9.2, 3.2, 3.8, 2],
-          [-8, 1.6, 60, 9.2, 3.2, 3.8, 3],
-          [-52, 1.6, -6, 3.8, 3.2, 9.2, 0],
-          [52, 1.6, 12, 3.8, 3.2, 9.2, 1]
-        ];
-        containers.forEach(([x, y, z, w, h, d, cIdx]) => {
-          const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshStandardMaterial({ map: contColors[cIdx], roughness: 0.7 }));
-          m.position.set(x, y, z);
-          m.castShadow = true; m.receiveShadow = true;
-          scene.add(m);
-          obstacles.push({ mesh: m, box: new THREE.Box3().setFromObject(m), height: h, destructible: false });
-        });
 
-        // 3. Abandoned Tactical Vehicles (SUVs & Cargo Trucks along the Asphalt Roads for PUBG Road Cover!)
+        // 2. 거점 구조물 + 들판 곳곳의 구조물 (집·창고·감시탑·폐허·진지·컨테이너·바위·저장탑·건초·활주로…)
+        MAP_PLAN.forEach(placeStructure);
+
+        // 3. 도로 위 버려진 차량 (엄폐물)
         function spawnAbandonedVehicle(vx, vz, rotY, colorHex, isTruck = false) {
           const vg = new THREE.Group();
           const bodyMat = new THREE.MeshStandardMaterial({ color: colorHex, metalness: 0.35, roughness: 0.6 });
@@ -3974,10 +4615,15 @@ MultiKit.VERSION = MK_VERSION;
           obstacles.push({ mesh: colMesh, box: new THREE.Box3().setFromObject(colMesh), height: 2.0, destructible: false });
         }
 
-        spawnAbandonedVehicle(-3.2, -32, 0, 0x3f6212, true);       // Military Cargo Truck on North Road
-        spawnAbandonedVehicle(3.2, 34, 0, 0x1d4ed8, false);        // Blue SUV on South Road
-        spawnAbandonedVehicle(-34, -3.2, Math.PI / 2, 0xb91c1c, false); // Red SUV on West Road
-        spawnAbandonedVehicle(36, 3.2, Math.PI / 2, 0xd97706, true);    // Industrial Truck on East Road
+
+        [
+          [-3.2, -40, 0, 0x3f6212, true], [3.2, 34, 0, 0x1d4ed8, false], [-34, -3.2, Math.PI / 2, 0xb91c1c, false],
+          [36, 3.2, Math.PI / 2, 0xd97706, true], [3.2, -88, 0, 0x6b7280, false], [-3.2, 92, 0, 0x0f766e, true],
+          [-92, 3.2, Math.PI / 2, 0x7c3aed, false], [88, -3.2, Math.PI / 2, 0x3f6212, true], [-3.2, 178, 0, 0xb91c1c, false],
+          [176, 3.2, Math.PI / 2, 0x1d4ed8, false], [-178, -3.2, Math.PI / 2, 0xd97706, true], [3.2, -182, 0, 0x6b7280, true],
+          [110.5, 40, 0, 0xf59e0b, false], [-110.5, -44, 0, 0x2563eb, true], [46, -110.5, Math.PI / 2, 0x991b1b, false],
+          [-50, 110.5, Math.PI / 2, 0x0f766e, false], [-105.5, 60, 0, 0x6b7280, false], [60, 105.5, Math.PI / 2, 0x7c3aed, true]
+        ].forEach(([x, z, r, c, t]) => spawnAbandonedVehicle(x, z, r, c, t));
 
         // 4. Stacked Tactical Sandbag Barricades (Low Cover for Slingshot Lobbing)
         const lowWalls = [
@@ -4001,20 +4647,6 @@ MultiKit.VERSION = MK_VERSION;
           obstacles.push({ mesh: m, box: new THREE.Box3().setFromObject(m), height: h, destructible: false });
         });
 
-        // 5. Destructible Cross-Braced Wooden Supply Crates (Ground + Rooftops)
-        const crateCoords = [
-          [-7, 0.9, 5], [8, 0.9, -5], [-18, 0.9, -6], [18, 0.9, 7],
-          [-6, 0.9, -18], [6, 0.9, 18], [-22, 0.9, 6], [22, 0.9, -6],
-          [0, 4.3, -4.5], [0, 4.3, 4.5], [-4.5, 4.3, 0], [4.5, 4.3, 0],
-          [0, 0.9, -54], [-54, 0.9, 10], [54, 0.9, -10], [10, 0.9, 56]
-        ];
-        crateCoords.forEach(([x, y, z]) => {
-          const m = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.8, 2.1), crateMat.clone());
-          m.position.set(x, y, z);
-          m.castShadow = true; m.receiveShadow = true;
-          scene.add(m);
-          obstacles.push({ obId: obstacles.length, mesh: m, box: new THREE.Box3().setFromObject(m), height: y + 0.9, destructible: true, hp: 70, maxHp: 70 });
-        });
 
         // 6. Natural Environment: Multi-Tiered Pine Trees, Craggy Rocks, Streetlamps & Multi-Cluster Stealth Bushes
         const trunkMat = new THREE.MeshStandardMaterial({ color: 0x451a03, roughness: 0.9 });
@@ -4022,12 +4654,16 @@ MultiKit.VERSION = MK_VERSION;
         const pineMat2 = new THREE.MeshStandardMaterial({ color: 0x166534, roughness: 0.85 });
         const rockMat = new THREE.MeshStandardMaterial({ color: 0x57534e, roughness: 0.92 });
 
-        const treeSpots = [
-          [-38, -38], [38, -38], [-38, 38], [38, 38],
-          [-82, -45], [82, -45], [-82, 48], [82, 48],
-          [-45, -82], [45, -82], [-45, 82], [45, 82],
-          [-24, -52], [24, -52], [-24, 52], [24, 52]
-        ];
+        // 나무: 도로·거점·구조물을 피해서 섬 곳곳에 (고정 시드)
+        const treeSpots = [];
+        for (let tries = 0; treeSpots.length < 170 && tries < 6000; tries++) {
+          const tx = (mapRng() - 0.5) * 410, tz = (mapRng() - 0.5) * 410;
+          if (distToRoad(tx, tz) < 5) continue;
+          if (POIS.some(p => Math.hypot(tx - p.cx, tz - p.cz) < p.radius + 2)) continue;
+          if (MAP_PLAN.some(st => Math.hypot(tx - st.x, tz - st.z) < Math.max(8, st.flat + 4))) continue;
+          if (treeSpots.some(([x, z]) => Math.hypot(tx - x, tz - z) < 7)) continue;
+          treeSpots.push([tx, tz]);
+        }
         treeSpots.forEach(([tx, tz], idx) => {
           const tg = new THREE.Group();
           const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.52, 2.6, 7), trunkMat);
@@ -4059,25 +4695,38 @@ MultiKit.VERSION = MK_VERSION;
           }
         });
 
-        // Roadside Utility Poles / Streetlights
-        [-60, -22, 22, 60].forEach(rz => {
-          const pole = addDecorMesh(new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 6.2, 6), darkMetalMat));
-          pole.position.set(5.4, 3.1, rz);
-          const arm = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.12, 0.12), darkMetalMat));
-          arm.position.set(4.7, 6.0, rz);
-          const lamp = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.15, 0.25), new THREE.MeshBasicMaterial({ color: 0xfef08a })));
-          lamp.position.set(4.0, 5.9, rz);
-        });
+
+        // 가로등: 십자 도로를 따라
+        for (let t = -196; t <= 196; t += 28) {
+          if (Math.abs(t) < 14 || Math.abs(Math.abs(t) - 108) < 8) continue;
+          for (const [px, pz, ax, az, lx, lz] of [[5.4, t, 4.7, t, 4.0, t], [t, 5.4, t, 4.7, t, 4.0]]) {
+            if (POIS.some(p => Math.hypot(px - p.cx, pz - p.cz) < p.radius - 6)) continue;
+            const pole = addDecorMesh(new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 6.2, 6), darkMetalMat));
+            pole.position.set(px, 3.1, pz);
+            const arm = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(px === 5.4 ? 1.6 : 0.12, 0.12, px === 5.4 ? 0.12 : 1.6), darkMetalMat));
+            arm.position.set(ax, 6.0, az);
+            const lamp = addDecorMesh(new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.15, 0.4), new THREE.MeshBasicMaterial({ color: 0xfef08a })));
+            lamp.position.set(lx, 5.9, lz);
+          }
+        }
 
         // Multi-Cluster Stealth Bushes with Wildflower Accents
-        const bushGeo = new THREE.DodecahedronGeometry(1.35, 1);
+        const bushGeo = new THREE.DodecahedronGeometry(1.35, 0); // 각진 덤불 (넓은 맵에 70개라 가볍게)
         const bushMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.9 });
         const bushLightMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.9 });
+        // 덤불 (숨을 수 있음): 학교 주변 + 섬 곳곳
         const bushCoords = [
           [-16, 0], [16, 0], [0, -20], [0, 22],
-          [-28, -10], [28, 10], [-12, 28], [12, -28],
-          [-50, 22], [50, -22], [-20, -64], [20, 66]
+          [-28, -10], [28, 10], [-12, 28], [12, -28]
         ];
+        for (let tries = 0; bushCoords.length < 70 && tries < 5000; tries++) {
+          const bx = (mapRng() - 0.5) * 410, bz = (mapRng() - 0.5) * 410;
+          if (distToRoad(bx, bz) < 4) continue;
+          if (MAP_PLAN.some(st => Math.hypot(bx - st.x, bz - st.z) < Math.max(7, st.flat + 3))) continue;
+          if (POIS.some(p => p.main && Math.hypot(bx - p.cx, bz - p.cz) < 13)) continue;
+          if (bushCoords.some(([x, z]) => Math.hypot(bx - x, bz - z) < 9)) continue;
+          bushCoords.push([bx, bz]);
+        }
         bushCoords.forEach(([bx, bz]) => {
           const bg = new THREE.Group();
           const mainLobe = new THREE.Mesh(bushGeo, bushMat);
@@ -4096,19 +4745,19 @@ MultiKit.VERSION = MK_VERSION;
           bushes.push({ x: bx, z: bz, radius: 2.4, mesh: bg });
         });
 
-        // 카툰: 움직이지 않는 장식을 구역별로 합치고(그리기 호출 감소), 모든 재질을 툰으로, 장애물에 외곽선
+
+        // 학교 옥상·마당의 나무상자 (나머지 상자 자리는 구조물 배치에서)
+        crateSpots.unshift([-7, 0.9, 5], [8, 0.9, -5], [-18, 0.9, -6], [18, 0.9, 7], [0, 4.3, -4.5], [0, 4.3, 4.5], [-4.5, 4.3, 0], [4.5, 4.3, 0]);
+
+        // 카툰: 움직이지 않는 장식을 구역별로 합치고(그리기 호출 감소), 모든 재질을 툰으로, 보이는 장애물에 외곽선
         const decorRoots = envDecorMeshes.splice(0);
         const chunks = bakeStaticDecor([...decorRoots, ...bushes.map(b => b.mesh)]);
         envDecorMeshes.push(...decorRoots, ...chunks);
         toonifyTree(scene);
         for (const ob of obstacles) {
           const m = ob.mesh.material;
-          if (Array.isArray(m) || (m && m.visible !== false)) addOutline(ob.mesh, ob.destructible ? 'prop' : 'env');
+          if (Array.isArray(m) || (m && m.visible !== false)) addOutline(ob.mesh, 'env');
         }
-
-        // 정리 목록: 경계벽(0~3)을 뺀 장애물과 덤불
-        for (let i = 4; i < obstacles.length; i++) arenaRoots.push(obstacles[i].mesh);
-        bushes.forEach(b => arenaRoots.push(b.mesh));
         invalidateObstacleCaches();
       }
 
@@ -4149,9 +4798,31 @@ MultiKit.VERSION = MK_VERSION;
       }
 
       // 아이템이 천천히 돌며 떠 있음. 이름표·바닥 고리·외곽선은 가까울 때만 (60m 밖은 움직이지 않음)
+      // 먼 곳 덜 그리기: 나무상자는 110m 안만, 장식 덩어리의 외곽선은 140m 안만 (넓은 맵 휴대폰 성능)
+      let cullTimer = 0;
+      function updateDistanceCulling(dt) {
+        cullTimer -= dt;
+        if (cullTimer > 0 || !camera) return;
+        cullTimer = 0.25;
+        const cx = camera.position.x, cz = camera.position.z;
+        for (const m of crateRoots) {
+          const dx = m.position.x - cx, dz = m.position.z - cz;
+          m.visible = dx * dx + dz * dz < 12100;
+        }
+        for (const m of envDecorMeshes) {
+          const hull = m.userData.outline;
+          if (!hull) continue;
+          if (!m.geometry.boundingSphere) m.geometry.computeBoundingSphere();
+          const c = m.geometry.boundingSphere.center;
+          const d = Math.hypot(c.x + m.position.x - cx, c.z + m.position.z - cz) - m.geometry.boundingSphere.radius;
+          hull.visible = d < 140;
+        }
+      }
+
       let lootClock = 0;
       function updateLootVisuals(dt) {
         lootClock += dt;
+        updateDistanceCulling(dt);
         // 신화 등급: 고리·빛기둥·고무줄이 무지개색으로 바뀜 (재질을 같이 써서 한 번만 바꾸면 됨)
         const R = M();
         if (R.lootRing[5]) rainbowColor(lootClock, R.lootRing[5].color);
@@ -4162,6 +4833,7 @@ MultiKit.VERSION = MK_VERSION;
           if (!l.active) continue;
           const dx = l.pos.x - px, dz = l.pos.z - pz;
           const d2 = dx * dx + dz * dz;
+          l.model.visible = d2 < 5625;  // 모형은 75m 안 (넓은 맵: 멀리 있는 아이템은 빛기둥만)
           l.label.visible = d2 < 36;    // 이름표는 6m 안 (여러 개가 겹쳐 어지럽지 않게)
           l.ring.visible = d2 < 2025;   // 바닥 고리는 45m 안
           if (l.beam) l.beam.visible = d2 > 4; // 빛기둥은 멀리서도 (바로 옆에선 가리지 않게 숨김)
@@ -4212,6 +4884,18 @@ MultiKit.VERSION = MK_VERSION;
         floatingDmgs.length = 0;
       }
 
+      // 아이템을 놓으면 벽 속에 묻히는 자리인지 (지붕 위처럼 장애물 위에 올라서는 자리는 괜찮음)
+      function lootBlocked(x, z) {
+        const fy = getTerrainFloorHeight(x, z);
+        let bad = false;
+        forObstaclesNear(x, z, 0.9, (ob) => {
+          if (bad || fy >= ob.height - 0.45) return;
+          const b = ob.box;
+          if (x > b.min.x - 0.9 && x < b.max.x + 0.9 && z > b.min.z - 0.9 && z < b.max.z + 0.9 && fy + 1.8 > b.min.y) bad = true;
+        });
+        return bad;
+      }
+
       // cfg: { seed, slots: 참가한 슬롯 목록, bots: 봇 수 } — 방장이 정해 'start' 이벤트로 모두에게 보냄
       function spawnEntities(cfg) {
         clearEntities();
@@ -4222,9 +4906,9 @@ MultiKit.VERSION = MK_VERSION;
         // Setup Random Dropship Flight Path across the Island (시드 난수 → 모두 같은 경로)
         const entryAngle = rng() * Math.PI * 2;
         const exitAngle = entryAngle + Math.PI + (rng() - 0.5) * 0.45;
-        const R = 98;
-        planeState.start.set(Math.cos(entryAngle) * R, 84, Math.sin(entryAngle) * R);
-        planeState.end.set(Math.cos(exitAngle) * R, 84, Math.sin(exitAngle) * R);
+        const R = 205;
+        planeState.start.set(Math.cos(entryAngle) * R, PLANE_ALT, Math.sin(entryAngle) * R);
+        planeState.end.set(Math.cos(exitAngle) * R, PLANE_ALT, Math.sin(exitAngle) * R);
         planeState.pos.copy(planeState.start);
         planeState.dir.subVectors(planeState.end, planeState.start).normalize();
         planeState.totalDist = planeState.start.distanceTo(planeState.end);
@@ -4294,37 +4978,49 @@ MultiKit.VERSION = MK_VERSION;
           });
         }
 
-        // 거점마다 아이템 16개 (시드 난수 → 모두 같은 위치·같은 종류). 앞의 2개는 새총 보장(일반~희귀),
-        //   나머지는 종류 비율 + 등급 가중치로 뽑음 → 높은 등급일수록 드묾
+        // 거점마다 아이템 (큰 거점 16개 · 작은 거점 10개, 시드 난수 → 모두 같은 위치·같은 종류).
+        //   앞의 2개는 새총 보장(일반~희귀), 나머지는 종류 비율 + 등급 가중치로 뽑음 → 높은 등급일수록 드묾
+        //   구조물 안(벽 속)에 떨어지면 다른 자리를 찾음. 건물 지붕 위는 그대로 (경사로로 올라감)
         POIS.forEach(poi => {
+          const n = poi.main ? 16 : 10;
           const poiLoot = [rollWeapon(rng, 2), rollWeapon(rng, 2)];
-          while (poiLoot.length < 16) poiLoot.push(rollLoot(rng, POI_MIX));
+          while (poiLoot.length < n) poiLoot.push(rollLoot(rng, POI_MIX));
           poiLoot.forEach((type, idx) => {
-            const ang = (idx / poiLoot.length) * Math.PI * 2 + rng() * 0.25;
-            const rad = idx < 3 ? 3.5 : (7 + rng() * 10);
-            const lx = poi.cx + Math.cos(ang) * rad;
-            const lz = poi.cz + Math.sin(ang) * rad;
-            const ly = getTerrainFloorHeight(lx, lz);
-            spawnLootAt(lx, ly, lz, type);
+            for (let k = 0; k < 8; k++) {
+              const ang = (idx / poiLoot.length) * Math.PI * 2 + rng() * 0.25 + k * 0.7;
+              const rad = idx < 3 ? 3.5 + k : (6 + rng() * (poi.radius * 0.62));
+              const lx = poi.cx + Math.cos(ang) * rad;
+              const lz = poi.cz + Math.sin(ang) * rad;
+              if (k < 7 && lootBlocked(lx, lz)) continue;
+              spawnLootAt(lx, getTerrainFloorHeight(lx, lz), lz, type);
+              break;
+            }
           });
         });
-        // 들판·도로에도 24개
-        for (let i = 0; i < 24; i++) {
-          const fx = (rng() - 0.5) * (ARENA_SIZE - 24);
-          const fz = (rng() - 0.5) * (ARENA_SIZE - 24);
-          spawnLootAt(fx, getTerrainFloorHeight(fx, fz), fz, rollLoot(rng, FIELD_MIX));
+        // 구조물 옆 (집 문 앞·감시탑 위·진지 안…): 자리마다 절반쯤
+        for (const [sx, sz] of lootSpots) {
+          if (rng() < 0.5) continue;
+          const type = rollLoot(rng, FIELD_MIX);
+          if (!lootBlocked(sx, sz)) spawnLootAt(sx, getTerrainFloorHeight(sx, sz), sz, type);
+        }
+        // 들판·도로에도 40개
+        for (let i = 0; i < 40; i++) {
+          const fx = (rng() - 0.5) * (ARENA_SIZE - 30);
+          const fz = (rng() - 0.5) * (ARENA_SIZE - 30);
+          const type = rollLoot(rng, FIELD_MIX);
+          if (!lootBlocked(fx, fz)) spawnLootAt(fx, getTerrainFloorHeight(fx, fz), fz, type);
         }
 
         zoneState = {
           phase: 0,
           timer: ZONE_PHASES[0].wait,
           shrinking: false,
-          currentRadius: 115,
+          currentRadius: ZONE_START_RADIUS,
           currentCenter: new THREE.Vector2(0, 0),
-          startRadius: 115,
+          startRadius: ZONE_START_RADIUS,
           startCenter: new THREE.Vector2(0, 0),
           targetRadius: ZONE_PHASES[0].targetRadius,
-          targetCenter: new THREE.Vector2((rng() - 0.5) * 36, (rng() - 0.5) * 36),
+          targetCenter: new THREE.Vector2((rng() - 0.5) * 90, (rng() - 0.5) * 90),
           dmgPerSec: ZONE_PHASES[0].dmg,
           final: false
         };
@@ -4335,41 +5031,81 @@ MultiKit.VERSION = MK_VERSION;
       // ==========================================
       // 6. Multi-Tier Elevation, Destructible Cover & Projectiles
       // ==========================================
-      function getBaseGroundHeight(x, z) {
-        // Keep central asphalt roads flat for vehicles
-        const roadDist = Math.min(Math.abs(x), Math.abs(z));
-        let roadMask = Math.max(0, Math.min(1, (roadDist - 5.5) / 8.0));
-
-        // Keep the 5 Named POI building footprints flat
-        let poiMask = 1.0;
-        for (const p of POIS) {
-          const d = Math.hypot(x - p.cx, z - p.cz);
-          if (d < 22) {
-            poiMask = Math.min(poiMask, Math.max(0, (d - 14) / 8.0));
-          }
-        }
-
-        // Smooth rolling hills, ridges, and tactical high-ground mounds in the open plains
-        let wave = Math.sin(x * 0.055) * Math.cos(z * 0.055) * 2.2
-                 + Math.sin((x + z) * 0.035) * 1.4;
-
-        // 4 Prominent Sniper Hill Mounds in the 4 quadrants between POIs
-        const hills = [
-          [-36, -36, 4.2, 22],
-          [36, -36, 3.8, 22],
-          [-36, 36, 3.8, 22],
-          [36, 36, 4.4, 22]
-        ];
+      // ── 지형: 물결 + 저격 언덕. 도로·거점·구조물 자리는 평평하게 (y=0) ──
+      //   계산이 무거워서 1m 격자로 한 번 구워 두고, 높이는 격자에서 보간해 읽음
+      const HG_N = ARENA_SIZE + 8;      // 격자 칸 수 (1m 칸)
+      const HG_HALF = HG_N / 2;
+      let _hg = null;
+      function rawGroundHeight(x, z) {
+        const wave = Math.sin(x * 0.055) * Math.cos(z * 0.055) * 2.2 + Math.sin((x + z) * 0.035) * 1.4;
         let hillBoost = 0;
-        for (const [hx, hz, hh, hr] of hills) {
+        for (const [hx, hz, hh, hr] of HILLS) {
           const hd = Math.hypot(x - hx, z - hz);
           if (hd < hr) {
             const t = 1 - hd / hr;
             hillBoost += hh * t * t * (3 - 2 * t);
           }
         }
-
-        return Math.max(0, (wave + hillBoost * 0.85) * roadMask * poiMask);
+        return wave + hillBoost * 0.85;
+      }
+      // 평평하게 할 정도 (0 = 완전히 평평, 1 = 원래 지형): 도로 · 거점 (구조물은 격자에 따로 찍음)
+      function flatMask(x, z) {
+        let mask = Math.max(0, Math.min(1, (distToRoad(x, z) - 1) / 8));
+        for (const p of POIS) {
+          const d = Math.hypot(x - p.cx, z - p.cz);
+          if (d < p.radius) mask = Math.min(mask, Math.max(0, (d - (p.radius - 8)) / 8));
+        }
+        return mask;
+      }
+      function buildHeightGrid() {
+        const n = HG_N + 1;
+        const mask = new Float32Array(n * n);
+        for (let j = 0; j < n; j++) {
+          for (let i = 0; i < n; i++) mask[j * n + i] = flatMask(i - HG_HALF, j - HG_HALF);
+        }
+        // 띠 모양 (활주로)
+        for (const st of MAP_PLAN) {
+          if (!st.strip) continue;
+          const [x1, z1, x2, z2, w] = st.strip;
+          const R = w / 2 + 5;
+          for (let j = Math.max(0, Math.floor(Math.min(z1, z2) - R + HG_HALF)); j <= Math.min(HG_N, Math.ceil(Math.max(z1, z2) + R + HG_HALF)); j++) {
+            for (let i = Math.max(0, Math.floor(Math.min(x1, x2) - R + HG_HALF)); i <= Math.min(HG_N, Math.ceil(Math.max(x1, x2) + R + HG_HALF)); i++) {
+              const d = distToSegment(i - HG_HALF, j - HG_HALF, st.strip);
+              if (d < R) mask[j * n + i] = Math.min(mask[j * n + i], Math.max(0, (d - w / 2) / 5));
+            }
+          }
+        }
+        // 구조물 자리: 반지름 flat 안은 평평, 바깥 5m 는 원래 지형으로 이어짐
+        for (const st of MAP_PLAN) {
+          if (!st.flat) continue;
+          const R = st.flat + 5;
+          const i0 = Math.max(0, Math.floor(st.x - R + HG_HALF)), i1 = Math.min(HG_N, Math.ceil(st.x + R + HG_HALF));
+          const j0 = Math.max(0, Math.floor(st.z - R + HG_HALF)), j1 = Math.min(HG_N, Math.ceil(st.z + R + HG_HALF));
+          for (let j = j0; j <= j1; j++) {
+            for (let i = i0; i <= i1; i++) {
+              const d = Math.hypot(i - HG_HALF - st.x, j - HG_HALF - st.z);
+              if (d < R) mask[j * n + i] = Math.min(mask[j * n + i], Math.max(0, (d - st.flat) / 5));
+            }
+          }
+        }
+        _hg = new Float32Array(n * n);
+        for (let j = 0; j < n; j++) {
+          for (let i = 0; i < n; i++) {
+            const k = j * n + i;
+            _hg[k] = mask[k] > 0 ? Math.max(0, rawGroundHeight(i - HG_HALF, j - HG_HALF) * mask[k]) : 0;
+          }
+        }
+      }
+      function getBaseGroundHeight(x, z) {
+        if (!_hg) buildHeightGrid();
+        const n = HG_N + 1;
+        const fx = Math.max(0, Math.min(HG_N - 1e-6, x + HG_HALF));
+        const fz = Math.max(0, Math.min(HG_N - 1e-6, z + HG_HALF));
+        const i = fx | 0, j = fz | 0, tx = fx - i, tz = fz - j;
+        const k = j * n + i;
+        const a = _hg[k] + (_hg[k + 1] - _hg[k]) * tx;
+        const b = _hg[k + n] + (_hg[k + n + 1] - _hg[k + n]) * tx;
+        return a + (b - a) * tz;
       }
 
       function getTerrainFloorHeight(x, z) {
@@ -4397,9 +5133,9 @@ MultiKit.VERSION = MK_VERSION;
         pos.x = Math.max(-half, Math.min(half, pos.x));
         pos.z = Math.max(-half, Math.min(half, pos.z));
 
-        for (const ob of obstacles) {
+        forObstaclesNear(pos.x, pos.z, radius, (ob) => {
           // If player is already elevated above the obstacle top (e.g. walking on 2nd-floor deck), skip horizontal push
-          if (pos.y >= ob.height - 0.45) continue;
+          if (pos.y >= ob.height - 0.45) return;
           const minX = ob.box.min.x - radius;
           const maxX = ob.box.max.x + radius;
           const minZ = ob.box.min.z - radius;
@@ -4415,7 +5151,7 @@ MultiKit.VERSION = MK_VERSION;
             else if (m === dz1) pos.z = minZ;
             else pos.z = maxZ;
           }
-        }
+        });
       }
 
       // 수평 이동을 짧은 단계로 나눠 충돌 처리 (프레임이 떨어져도 벽·건물을 뚫고 지붕으로 순간이동하지 않음)
@@ -4439,7 +5175,7 @@ MultiKit.VERSION = MK_VERSION;
       function removeObstacle(ob) {
         const idx = obstacles.indexOf(ob);
         if (idx >= 0) obstacles.splice(idx, 1);
-        scene.remove(ob.mesh); // GPU 자원은 다음 맵 생성 때 arenaRoots 로 해제
+        scene.remove(ob.mesh); // GPU 자원은 다음 매치에 나무상자를 다시 깔 때 crateRoots 로 해제
         invalidateObstacleCaches();
       }
 
@@ -5955,6 +6691,9 @@ MultiKit.VERSION = MK_VERSION;
             if (!planeState.active || planeState.progress >= b.ejectDist) {
               b.dropState = 'FREEFALL';
               b.rig.root.visible = true;
+              // 넓은 맵: 뛰어내린 곳에서 가까운 거점 두 곳 중 하나로 활강
+              const near = POIS.slice().sort((p1, p2) => Math.hypot(p1.cx - b.pos.x, p1.cz - b.pos.z) - Math.hypot(p2.cx - b.pos.x, p2.cz - b.pos.z));
+              b.targetPoi = near[Math.random() < 0.6 ? 0 : 1];
             }
             continue;
           }
@@ -6243,7 +6982,7 @@ MultiKit.VERSION = MK_VERSION;
 
             // Obstacle collision
             let hitObstacle = false;
-            for (const ob of obstacles) {
+            for (const ob of obstaclesAt(nextPos.x, nextPos.z)) {
               if (ob.box.containsPoint(nextPos)) {
                 if (ob.destructible && !p.visual) {
                   damageObstacle(ob, p.crateDmg);
@@ -6339,9 +7078,13 @@ MultiKit.VERSION = MK_VERSION;
               const nextCfg = ZONE_PHASES[zoneState.phase];
               zoneState.timer = nextCfg.wait;
               zoneState.targetRadius = nextCfg.targetRadius;
+              // 다음 안전지대는 지금 자기장 안 어딘가 (넓은 맵이라 많이 움직일 수 있음)
+              const room = Math.max(0, zoneState.currentRadius - nextCfg.targetRadius) * 0.55;
+              const za = Math.random() * Math.PI * 2, zr = Math.random() * room;
+              const lim = ARENA_SIZE / 2 - nextCfg.targetRadius * 0.5;
               zoneState.targetCenter.set(
-                zoneState.currentCenter.x + (Math.random() - 0.5) * 8,
-                zoneState.currentCenter.y + (Math.random() - 0.5) * 8
+                clamp(zoneState.currentCenter.x + Math.cos(za) * zr, -lim, lim),
+                clamp(zoneState.currentCenter.y + Math.sin(za) * zr, -lim, lim)
               );
               zoneState.dmgPerSec = nextCfg.dmg;
             } else {
@@ -6449,9 +7192,16 @@ MultiKit.VERSION = MK_VERSION;
         }
       }
 
+      // 전체 지도(M)는 섬 전체, 작은 지도는 나를 가운데 두고 주변 180m 만 (넓은 맵에서도 알아보기 쉽게)
+      const MINIMAP_SPAN = 180;
       function renderMapCanvas(ctx, w, h, isFullMap) {
-        const scale = w / ARENA_SIZE;
-        const toMap = (val) => (val + ARENA_SIZE / 2) * scale;
+        const span = isFullMap ? ARENA_SIZE : MINIMAP_SPAN;
+        const scale = w / span;
+        const ox = isFullMap || !player ? 0 : clamp(player.pos.x, -ARENA_SIZE / 2 + span / 2, ARENA_SIZE / 2 - span / 2);
+        const oz = isFullMap || !player ? 0 : clamp(player.pos.z, -ARENA_SIZE / 2 + span / 2, ARENA_SIZE / 2 - span / 2);
+        const toMapX = (val) => (val - ox + span / 2) * scale;
+        const toMapZ = (val) => (val - oz + span / 2) * scale;
+        const inView = (x, z, r) => Math.abs(x - ox) < span / 2 + r && Math.abs(z - oz) < span / 2 + r;
 
         ctx.clearRect(0, 0, w, h);
         ctx.fillStyle = '#0f172a';
@@ -6465,15 +7215,24 @@ MultiKit.VERSION = MK_VERSION;
           ctx.beginPath(); ctx.moveTo(0, pos); ctx.lineTo(w, pos); ctx.stroke();
         }
 
+        // 도로
+        ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+        ctx.lineCap = 'round';
+        for (const [x1, z1, x2, z2, rw] of ROADS) {
+          ctx.lineWidth = Math.max(1.5, rw * scale);
+          ctx.beginPath(); ctx.moveTo(toMapX(x1), toMapZ(z1)); ctx.lineTo(toMapX(x2), toMapZ(z2)); ctx.stroke();
+        }
         for (let i = 4; i < obstacles.length; i++) {
           const ob = obstacles[i];
           const b = ob.box;
-          ctx.fillStyle = ob.destructible ? '#b45309' : '#475569';
-          ctx.fillRect(toMap(b.min.x), toMap(b.min.z), (b.max.x - b.min.x) * scale, (b.max.z - b.min.z) * scale);
+          if (!inView((b.min.x + b.max.x) / 2, (b.min.z + b.max.z) / 2, 30)) continue;
+          ctx.fillStyle = ob.destructible ? '#b45309' : '#64748b';
+          ctx.fillRect(toMapX(b.min.x), toMapZ(b.min.z), Math.max(1, (b.max.x - b.min.x) * scale), Math.max(1, (b.max.z - b.min.z) * scale));
         }
 
         for (const poi of POIS) {
-          const px = toMap(poi.cx), pz = toMap(poi.cz);
+          if (!inView(poi.cx, poi.cz, poi.radius + 20)) continue;
+          const px = toMapX(poi.cx), pz = toMapZ(poi.cz);
           ctx.strokeStyle = poi.color;
           ctx.lineWidth = 1.2;
           ctx.beginPath();
@@ -6481,10 +7240,9 @@ MultiKit.VERSION = MK_VERSION;
           ctx.stroke();
 
           ctx.fillStyle = '#f8fafc';
-          ctx.font = isFullMap ? 'bold 11px sans-serif' : 'bold 8px sans-serif';
+          ctx.font = isFullMap ? 'bold 10px sans-serif' : 'bold 9px sans-serif';
           ctx.textAlign = 'center';
-          const shortName = poi.name.split(' ')[1] || poi.name;
-          ctx.fillText(isFullMap ? poi.name.split(' (')[0] : shortName, px, pz - 4);
+          ctx.fillText(isFullMap ? poi.name.split(' (')[0] : poi.short, px, pz - 4);
         }
 
         if (planeState.active || isFullMap) {
@@ -6493,15 +7251,15 @@ MultiKit.VERSION = MK_VERSION;
           ctx.setLineDash([4, 4]);
           ctx.lineWidth = 1.5;
           ctx.beginPath();
-          ctx.moveTo(toMap(planeState.start.x), toMap(planeState.start.z));
-          ctx.lineTo(toMap(planeState.end.x), toMap(planeState.end.z));
+          ctx.moveTo(toMapX(planeState.start.x), toMapZ(planeState.start.z));
+          ctx.lineTo(toMapX(planeState.end.x), toMapZ(planeState.end.z));
           ctx.stroke();
           ctx.restore();
 
           if (planeState.active) {
             ctx.fillStyle = '#fbbf24';
             ctx.beginPath();
-            ctx.arc(toMap(planeState.pos.x), toMap(planeState.pos.z), isFullMap ? 5 : 3.5, 0, Math.PI * 2);
+            ctx.arc(toMapX(planeState.pos.x), toMapZ(planeState.pos.z), isFullMap ? 5 : 3.5, 0, Math.PI * 2);
             ctx.fill();
           }
         }
@@ -6509,18 +7267,18 @@ MultiKit.VERSION = MK_VERSION;
         ctx.strokeStyle = 'rgba(255,255,255,0.85)';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.arc(toMap(zoneState.targetCenter.x), toMap(zoneState.targetCenter.y), zoneState.targetRadius * scale, 0, Math.PI * 2);
+        ctx.arc(toMapX(zoneState.targetCenter.x), toMapZ(zoneState.targetCenter.y), zoneState.targetRadius * scale, 0, Math.PI * 2);
         ctx.stroke();
 
         ctx.strokeStyle = '#3b82f6';
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(toMap(zoneState.currentCenter.x), toMap(zoneState.currentCenter.y), zoneState.currentRadius * scale, 0, Math.PI * 2);
+        ctx.arc(toMapX(zoneState.currentCenter.x), toMapZ(zoneState.currentCenter.y), zoneState.currentRadius * scale, 0, Math.PI * 2);
         ctx.stroke();
 
         if (player) {
-          const px = toMap(player.pos.x), pz = toMap(player.pos.z);
-          const tx = toMap(zoneState.targetCenter.x), tz = toMap(zoneState.targetCenter.y);
+          const px = toMapX(player.pos.x), pz = toMapZ(player.pos.z);
+          const tx = toMapX(zoneState.targetCenter.x), tz = toMapZ(zoneState.targetCenter.y);
           const distWorld = Math.hypot(player.pos.x - zoneState.targetCenter.x, player.pos.z - zoneState.targetCenter.y);
           if (distWorld > zoneState.targetRadius) {
             ctx.save();
@@ -6550,7 +7308,7 @@ MultiKit.VERSION = MK_VERSION;
         for (const a of airdrops) {
           if (a.looted) continue;
           ctx.fillStyle = '#ef4444';
-          ctx.fillRect(toMap(a.pos.x) - 3, toMap(a.pos.z) - 3, 6, 6);
+          ctx.fillRect(toMapX(a.pos.x) - 3, toMapZ(a.pos.z) - 3, 6, 6);
         }
       }
 
@@ -6885,8 +7643,8 @@ MultiKit.VERSION = MK_VERSION;
       //   pl: 사람 [slot, x, y, z, yaw, hp, alive, kills, 헬멧내구, 조끼내구, 방어구Lv(헬멧|조끼<<2), 든 새총 번호, melee, drop, flags, charge, pitch]
       //   iv: 참가자 소지품 [slot, S, M, L, SG, HB, 연막, 폭죽, 구급, 가한피해, 1번칸 새총, 2번칸 새총]
       //   bo: 살아 있는 봇 [id, x, y, z, yaw, hp, drop, 방어구Lv(헬멧|조끼<<2), 새총 번호, melee, flags]
-      //   lo: 남아 있는 아이템 번호 · lx: 맵에 새로 생긴 아이템 [lid, type, x, y, z]
-      //   cr: 남은 나무상자 · ad: 보급 상자 · db: 전리품 상자 · pn: 수송기 · zn: 자기장
+      //   lo: 남아 있는 아이템 (번호별 비트, 6비트씩 글자) · lx: 맵에 새로 생긴 아이템 [lid, type, x, y, z]
+      //   cr: 남은 나무상자 (비트) · ad: 보급 상자 · db: 전리품 상자 · pn: 수송기 · zn: 자기장
       // 방어구 레벨 묶음 (부서진 것은 0)
       const armorBits = (t) => (getHelmet(t) > 0 ? t.helmetLv : 0) | ((getVest(t) > 0 ? t.vestLv : 0) << 2);
       function humanRow(slot, h, isMe) {
@@ -6905,6 +7663,26 @@ MultiKit.VERSION = MK_VERSION;
           Math.round((isMe ? chargePower : (h.chargePower || 0)) * 10), r2(isMe ? camPitch : (h.aimPitch || 0))];
       }
 
+      const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+      function bitsEncode(n, has) {
+        let out = '';
+        for (let i = 0; i < n; i += 6) {
+          let v = 0;
+          for (let b = 0; b < 6; b++) if (i + b < n && has(i + b)) v |= 1 << b;
+          out += B64[v];
+        }
+        return out;
+      }
+      function bitsDecode(str) {
+        const set = new Set();
+        for (let c = 0; c < str.length; c++) {
+          const v = B64.indexOf(str[c]);
+          if (v < 0) continue;
+          for (let b = 0; b < 6; b++) if (v & (1 << b)) set.add(c * 6 + b);
+        }
+        return set;
+      }
+
       function buildSnapshot() {
         if (!player || matchPhase !== 'play') return { ph: matchPhase };
         const pl = [humanRow(mkRoom.mySlot, player, true)];
@@ -6919,13 +7697,14 @@ MultiKit.VERSION = MK_VERSION;
           Math.max(0, DROP_STATES.indexOf(b.dropState)), armorBits(b), weaponIndex(b.weapon),
           Math.max(0, MELEE_CODES.indexOf(b.meleeType)), (b.drawing ? 1 : 0) | (b.meleeSwing > 0 ? 16 : 0)
         ]);
-        const lo = [], lx = [];
+        const lx = [];
         for (const l of lootItems) {
-          if (!l.active) continue;
-          lo.push(l.lid);
-          if (l.lid >= baseLootCount) lx.push([l.lid, LOOT_TYPES.indexOf(l.type), r2(l.pos.x), r2(l.pos.y - 0.65), r2(l.pos.z)]);
+          if (l.active && l.lid >= baseLootCount) lx.push([l.lid, LOOT_TYPES.indexOf(l.type), r2(l.pos.x), r2(l.pos.y - 0.65), r2(l.pos.z)]);
         }
-        const cr = obstacles.filter(o => o.destructible).map(o => o.obId);
+        // 남은 아이템·나무상자는 번호마다 1비트 (넓은 맵이라 수백 개 → 글자 몇십 개)
+        const lo = bitsEncode(nextLootId, (lid) => { const l = lootById.get(lid); return !!(l && l.active); });
+        const crAlive = new Set(obstacles.filter(o => o.destructible).map(o => o.obId));
+        const cr = bitsEncode(crateSpots.length, (k) => crAlive.has(staticObstacleCount + k));
         const ad = airdrops.map(a => [r1(a.pos.x), r1(a.pos.y), r1(a.pos.z), a.landed ? 1 : 0, a.looted ? 1 : 0]);
         const db = deathBoxes.map(d => [r2(d.pos.x), r2(d.pos.y - 0.4), r2(d.pos.z), d.looted ? 1 : 0, d.vk, d.vid]);
         const pn = [planeState.active ? 1 : 0, r1(planeState.progress), r1(planeState.start.x), r1(planeState.start.z), r1(planeState.end.x), r1(planeState.end.z)];
@@ -7218,8 +7997,8 @@ MultiKit.VERSION = MK_VERSION;
             if (!lootById.has(lid) && LOOT_TYPES[ti] && [x, y, z].every(finite)) spawnLootAt(x, y, z, LOOT_TYPES[ti], lid);
           }
         }
-        if (Array.isArray(snap.lo)) {
-          const active = new Set(snap.lo);
+        if (typeof snap.lo === 'string') {
+          const active = bitsDecode(snap.lo);
           const pendingLoot = new Set(r.pending.filter(x => x.lid !== undefined).map(x => x.lid));
           for (const l of lootItems) {
             const on = active.has(l.lid) && !pendingLoot.has(l.lid);
@@ -7227,8 +8006,8 @@ MultiKit.VERSION = MK_VERSION;
           }
         }
 
-        if (Array.isArray(snap.cr)) {
-          const aliveCrates = new Set(snap.cr);
+        if (typeof snap.cr === 'string') {
+          const aliveCrates = new Set([...bitsDecode(snap.cr)].map(k => staticObstacleCount + k));
           let changed = false;
           for (let i = obstacles.length - 1; i >= 0; i--) {
             const ob = obstacles[i];
@@ -7246,8 +8025,8 @@ MultiKit.VERSION = MK_VERSION;
           const [act, prog, sx, sz, ex, ez] = snap.pn;
           planeState.active = act === 1;
           planeState.progress = prog;
-          planeState.start.set(sx, 84, sz);
-          planeState.end.set(ex, 84, ez);
+          planeState.start.set(sx, PLANE_ALT, sz);
+          planeState.end.set(ex, PLANE_ALT, ez);
           planeState.dir.subVectors(planeState.end, planeState.start).normalize();
           planeState.totalDist = planeState.start.distanceTo(planeState.end);
           planeState.pos.copy(planeState.start).addScaledVector(planeState.dir, prog);
