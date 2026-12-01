@@ -23,9 +23,22 @@
 
 4. 조작:
    WASD / Space 이동·점프 · 마우스 시점 · 좌클릭 차징 발사 · 우클릭 정조준
-   Shift / C 구르기 · 1~4 탄 선택 · V 근접 · F 줍기·강하 · H 구급상자 · Q/E 피킹 · M 지도
+   Shift / C 구르기 · 1·2 새총 칸 · V 근접 · 3·4 연막·폭죽 캡슐 · F 줍기·강하 · H 구급상자 · Q/E 피킹 · M 지도
 
-5. 안드로이드 앱 (APK):
+5. 장비 (등급: 일반 < 고급 < 희귀 < 영웅 < 전설 < 신화, 높을수록 드물고 색이 화려함):
+   - 새총은 2칸 + 근접 무기 1칸. 칸이 꽉 찬 채 새총을 주우면 든 새총을 바닥에 내려놓고 바꿉니다.
+   - 새총마다 쓰는 탄 규격이 정해져 있습니다 (다른 규격은 못 씀). 연막·폭죽 캡슐은 벌새총 빼고 공용.
+       S 자갈(일반) · M 쇠구슬(고급, 2번 튕김) · L 납탄(희귀, 묵직) · 산탄(고급, 한 번에 7알) · 벌새 유도탄(신화)
+   - 새총 9종
+       일반 나무 새총(S) · 고급 속사 새총(S, 빠른 연사) · 고급 쇠뿔 새총(M)
+       희귀 흩뿌리개(산탄, 근거리) · 희귀 컴파운드 새총(M, 빠른 탄속)
+       영웅 망치 새총(L, 사거리 짧고 한 방이 강함) · 영웅 매의 눈(L, 장력 최강·연사 느림·망원 조준)
+       전설 황금 사냥꾼(M, 빠르고 강함 + 1번 더 튕김)
+       신화 벌새총(벌새 유도탄 5발: 벌새가 날아가 표적을 쫓아 요격, 프라이팬으로 못 막음) — 보급 상자에서만 2.5%
+   - 방어구 Lv1(일반)·Lv2(희귀)·Lv3(영웅): 레벨이 높을수록 내구도가 크고 피해를 더 줄입니다. 보급 상자는 Lv3.
+   - 바닥 아이템: 고리·이름표 색 = 등급, 영웅 이상은 하늘로 빛기둥, 신화는 무지개색.
+
+6. 안드로이드 앱 (APK):
    - 빌드:  ./android/build.sh   →  android/build/slingshot-survival.apk
      필요 도구 (Ubuntu/Debian):  sudo apt install android-sdk-platform-23 aapt dalvik-exchange zipalign apksigner
      (JDK 11 이상 필요. Gradle·Android Studio 없이 빌드됩니다)
@@ -35,11 +48,12 @@
    - 서명 키: 처음 빌드할 때 android/debug.keystore 를 만들어 씁니다 (저장소에는 올리지 않음).
      폰에 설치된 앱을 업데이트하려면 같은 키로 서명해야 하니 이 파일을 잘 보관하세요.
      배포용 키:  KEYSTORE=내키.jks KS_PASS=... KEY_ALIAS=... KEY_PASS=... ./android/build.sh
-   - 버전 올리기:  VERSION_CODE=2 VERSION_NAME=1.0.1 ./android/build.sh
+   - 버전 올리기:  VERSION_CODE=3 VERSION_NAME=1.1.1 ./android/build.sh   (지금: 2 · 1.1.0 장비 개편)
    - 구글 플레이에 올리려면 AAB 형식과 최신 targetSdk 가 필요해 Android Studio(Gradle) 프로젝트로 옮겨야 합니다.
 
-6. 개발 메모:
-   - 멀티 동기화 규칙 버전 2: 이전 index.html 과는 같은 방에서 플레이할 수 없습니다.
+7. 개발 메모:
+   - 멀티 동기화 규칙 버전 3 (장비 개편): 이전 index.html 과는 같은 방에서 플레이할 수 없습니다.
+   - 장비 수치는 index.html 의 RARITY · CALIBERS · WEAPONS · ARMOR, 나오는 비율은 RARITY_WEIGHT · POI_MIX · MYTHIC_AIRDROP_CHANCE 에서 바꿀 수 있습니다.
    - 게임 판정(피해·아이템·자기장·봇)은 방장 기기에서만 돌고, 참가자는 입력을 보내고 결과를 받습니다.
    - HTML 의 Tailwind 클래스를 바꿨다면 CSS 를 다시 만드세요:  node tools/build-css.mjs
    - 3D 모델(캐릭터·무기·아이템·상자·수송기)은 모두 코드로 만듭니다 (외부 모델 파일 없음).
