@@ -1,5 +1,15 @@
 새총 서바이벌 2.5D - MultiKit 멀티플레이 실행 가이드
 
+0. Photon 온라인 (추천 · 서버 필요 없음):
+   - 시작 화면 [🌐 Photon 온라인] → 방장은 [방 만들기], 참가자는 방 코드(5자리) 입력 후 [방 참가]
+   - 모두 같은 '서버 지역'(기본 한국 kr)을 골라야 만납니다.
+   - Photon Realtime 클라우드(photonengine.com)가 메시지를 전달하고, 게임 판정은 지금처럼 방장 기기에서 합니다.
+   - AppId: index.html 의 PHOTON_APP_ID (Photon 대시보드 → Realtime 앱). 앱·웹페이지 안에 들어가는 공개 값입니다.
+   - Photon 무료 플랜(동시 접속 20명)은 개발·비상업용입니다. 앱을 배포하려면 유료 플랜이 필요합니다.
+   - SDK: vendor/photon-realtime.js (Photon Realtime JS SDK 4.4.0, Photon 을 고를 때만 불러옴).
+     index.html 만 따로 연 경우에는 CDN(jsdelivr)에서 받습니다.
+   - 아래 1~3은 Photon 대신 직접 띄운 중계 서버를 쓰는 방법입니다 ([🖥️ 직접 중계 서버]).
+
 1. 중계 서버 실행 (Node.js 22 이상 권장):
    cd server
    node relay.js
@@ -57,11 +67,13 @@
    - 서명 키: 처음 빌드할 때 android/debug.keystore 를 만들어 씁니다 (저장소에는 올리지 않음).
      폰에 설치된 앱을 업데이트하려면 같은 키로 서명해야 하니 이 파일을 잘 보관하세요.
      배포용 키:  KEYSTORE=내키.jks KS_PASS=... KEY_ALIAS=... KEY_PASS=... ./android/build.sh
-   - 버전 올리기:  VERSION_CODE=4 VERSION_NAME=1.2.1 ./android/build.sh   (지금: 3 · 1.2.0 넓은 맵)
+   - 버전 올리기:  VERSION_CODE=5 VERSION_NAME=1.3.1 ./android/build.sh   (지금: 4 · 1.3.0 Photon 온라인)
    - 구글 플레이에 올리려면 AAB 형식과 최신 targetSdk 가 필요해 Android Studio(Gradle) 프로젝트로 옮겨야 합니다.
 
 8. 개발 메모:
    - 멀티 동기화 규칙 버전 4 (넓은 맵 + 장비 개편): 이전 index.html 과는 같은 방에서 플레이할 수 없습니다.
+   - 통신 계층: MultiKit 의 Link(직접 중계 서버) 또는 PhotonLink(Photon 방). 둘 다 같은 모양이라 게임 코드는 똑같습니다.
+     Photon 의 앱 버전 = 'SLINGSHOT25D-v규칙버전' 이라 규칙 버전이 다르면 서로 방을 찾지 못합니다.
    - 맵 배치는 index.html 의 POIS · ROADS · HILLS · MAP_PLAN(고정 시드라 모두에게 같은 맵)에서 바꿉니다.
      지형 높이는 1m 격자로 한 번 구워 두고, 장애물은 16m 칸으로 나눠 근처 것만 충돌 판정합니다.
    - 장비 수치는 index.html 의 RARITY · CALIBERS · WEAPONS · ARMOR, 나오는 비율은 RARITY_WEIGHT · POI_MIX · MYTHIC_AIRDROP_CHANCE 에서 바꿀 수 있습니다.

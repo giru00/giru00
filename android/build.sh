@@ -11,7 +11,7 @@
 #     기본: android/debug.keystore (없으면 새로 만듦 — 같은 키로 서명해야 폰에서 덮어쓰기 업데이트가 됨)
 #     배포용 키:  KEYSTORE=내키.jks KS_PASS=... KEY_ALIAS=... KEY_PASS=... ./android/build.sh
 #
-#   버전:  VERSION_CODE=4 VERSION_NAME=1.2.1 ./android/build.sh
+#   버전:  VERSION_CODE=5 VERSION_NAME=1.3.1 ./android/build.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -23,8 +23,8 @@ KEYSTORE="${KEYSTORE:-$HERE/debug.keystore}"
 KS_PASS="${KS_PASS:-android}"
 KEY_ALIAS="${KEY_ALIAS:-androiddebugkey}"
 KEY_PASS="${KEY_PASS:-android}"
-VERSION_CODE="${VERSION_CODE:-3}"
-VERSION_NAME="${VERSION_NAME:-1.2.0}"
+VERSION_CODE="${VERSION_CODE:-4}"
+VERSION_NAME="${VERSION_NAME:-1.3.0}"
 APK_NAME="slingshot-survival.apk"
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "필요한 도구가 없습니다: $1" >&2; exit 1; }; }
@@ -46,6 +46,9 @@ if grep -q 'cdnjs.cloudflare.com\|fonts.googleapis.com' "$OUT/assets/www/index.h
   echo "index.html 에 외부 주소가 남아 있습니다" >&2; exit 1
 fi
 cp "$HERE/vendor/three-r128.min.js" "$OUT/assets/www/three.min.js"
+# Photon 온라인 멀티용 SDK (Photon 을 고를 때만 불러옴)
+mkdir -p "$OUT/assets/www/vendor"
+cp "$ROOT/vendor/photon-realtime.js" "$OUT/assets/www/vendor/photon-realtime.js"
 
 # 버전 번호를 매니페스트에 넣음
 sed -e "s/android:versionCode=\"[0-9]*\"/android:versionCode=\"$VERSION_CODE\"/" \
